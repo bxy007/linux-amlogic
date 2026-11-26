@@ -59,11 +59,20 @@ static void hdmi_phy_suspend(void);
 static void hdmi_phy_wakeup(struct hdmitx_dev *hdev);
 static void hdmitx_set_phy(struct hdmitx_dev *hdev);
 static void hdmitx_set_hw(struct hdmitx_dev *hdev);
-static void hdmitx_csc_config(unsigned char input_color_format,
+enum hdmitx_csc_std {
+	HDMITX_CSC_BT601 = 0,
+	HDMITX_CSC_BT709,
+	HDMITX_CSC_BT2020,
+};
+
+/* Modesets and metadata callbacks can both program the DWC matrix. */
+static DEFINE_SPINLOCK(hdmitx_csc_lock);
+static void hdmitx_csc_config(struct hdmitx_dev *hdev,
+	unsigned char input_color_format,
 	unsigned char output_color_format, unsigned char color_depth);
 static int hdmitx_hdmi_dvi_config(struct hdmitx_dev *hdev,
 	unsigned int dvi_mode);
-static void hdmitx_set_avi_colorimetry(struct hdmi_format_para *para);
+static void hdmitx_set_avi_colorimetry(struct hdmitx_dev *hdev, unsigned int cmd);
 
 struct ksv_lists_ {
 	unsigned char valid;
@@ -2160,22 +2169,24 @@ void hdmitx_set_enc_hw(struct hdmitx_dev *hdev)
 	case COLORDEPTH_48B:
 		if (hdev->chip_type >= MESON_CPU_ID_GXM) {
 			unsigned int hs_flag = 0;
-			/* 12-10 dithering on */
+			/* 12-10 dithering off */
 			hd_set_reg_bits(P_VPU_HDMI_FMT_CTRL, 0, 4, 1);
 			/* hsync/vsync not invert */
 			hs_flag = (hd_read_reg(P_VPU_HDMI_SETTING) >> 2) & 0x3;
 			hd_set_reg_bits(P_VPU_HDMI_SETTING, 0, 2, 2);
-			/* 12-10 rounding off */
-			hd_set_reg_bits(P_VPU_HDMI_FMT_CTRL, 0, 10, 1);
+			/* Only round when reducing to a 10-bit output. */
+			hd_set_reg_bits(P_VPU_HDMI_FMT_CTRL,
+				hdev->cur_video_param->color_depth == COLORDEPTH_30B, 10, 1);
 			/* 10-8 dithering off (2x2 old dither) */
 			hd_set_reg_bits(P_VPU_HDMI_DITH_CNTL, 0, 4, 1);
 			/* set hsync/vsync */
 			hd_set_reg_bits(P_VPU_HDMI_DITH_CNTL, hs_flag, 2, 2);
 		} else {
 			hd_set_reg_bits(P_VPU_HDMI_FMT_CTRL, 0, 4, 1);
-			hd_set_reg_bits(P_VPU_HDMI_FMT_CTRL, 0, 10, 1);
+			hd_set_reg_bits(P_VPU_HDMI_FMT_CTRL,
+				hdev->cur_video_param->color_depth == COLORDEPTH_30B, 10, 1);
 		}
-	break;
+		break;
 	default:
 		if (hdev->chip_type >= MESON_CPU_ID_GXM) {
 			/* 12-10 dithering off */
@@ -4092,7 +4103,7 @@ static int hdmitx_hdmi_dvi_config(struct hdmitx_dev *hdev,
 						unsigned int dvi_mode)
 {
 	if (dvi_mode == 1) {
-		hdmitx_csc_config(TX_INPUT_COLOR_FORMAT,
+		hdmitx_csc_config(hdev, TX_INPUT_COLOR_FORMAT,
 			COLORSPACE_RGB444, TX_COLOR_DEPTH);
 
 		/* set dvi flag */
@@ -4164,16 +4175,7 @@ static int hdmitx_cntl_config(struct hdmitx_dev *hdev, unsigned int cmd,
 	case CONF_CLR_AUDINFO_PACKET:
 		break;
 	case CONF_AVI_BT2020:
-		if (argv == SET_AVI_NO_CM) {
-			hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF1, 0, 6, 2);
-			hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF2, 0, 4, 3);
-		}
-		if (argv == SET_AVI_BT2020) {
-			hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF1, 3, 6, 2);
-			hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF2, 6, 4, 3);
-		}
-		if (argv == CLR_AVI_BT2020)
-			hdmitx_set_avi_colorimetry(hdev->para);
+		hdmitx_set_avi_colorimetry(hdev, argv);
 		break;
 	case CONF_GET_AVI_BT2020:
 		if (((hdmitx_rd_reg(HDMITX_DWC_FC_AVICONF1) & 0xC0) == 0xC0) &&
@@ -4536,15 +4538,9 @@ static void hdmi_phy_wakeup(struct hdmitx_dev *hdev)
 	hdmitx_set_phy(hdev);
 }
 
-void hdmitx_set_avi_colorimetry(struct hdmi_format_para *para)
+static bool hdmitx_vic_is_sd(enum hdmi_vic vic)
 {
-	struct hdmitx_dev *hdev = get_hdmitx_device();
-
-	if (!para)
-		return;
-
-	/* set Colorimetry in AVIInfo */
-	switch (para->vic) {
+	switch (vic) {
 	case HDMI_640x480p60_4x3:
 	case HDMI_720x480p60_4x3:
 	case HDMI_720x480p60_16x9:
@@ -4590,21 +4586,17 @@ void hdmitx_set_avi_colorimetry(struct hdmi_format_para *para)
 	case HDMI_720x480p240_16x9:
 	case HDMI_720x480i240_4x3:
 	case HDMI_720x480i240_16x9:
-		/* C1C0 601 */
-		hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF1, 1, 6, 2);
-		hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF2, 0, 4, 3);
-		break;
+		return true;
 	default:
-		if (hdev->colormetry) {
-			hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF1, 3, 6, 2);
-			hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF2, 6, 4, 3);
-		} else {
-			/* C1C0 709 */
-			hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF1, 2, 6, 2);
-			hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF2, 0, 4, 3);
-		}
-		break;
+		return false;
 	}
+}
+
+static enum hdmitx_csc_std hdmitx_default_csc_std(struct hdmitx_dev *hdev)
+{
+	if (hdev->para && hdmitx_vic_is_sd(hdev->para->vic))
+		return HDMITX_CSC_BT601;
+	return hdev->colormetry ? HDMITX_CSC_BT2020 : HDMITX_CSC_BT709;
 }
 
 /*
@@ -4623,7 +4615,6 @@ static void config_hdmi20_tx(enum hdmi_vic vic,
 	struct hdmi_cea_timing *t = &para->timing;
 	unsigned long   data32;
 	unsigned char   vid_map;
-	unsigned char   csc_en;
 	unsigned char   default_phase = 0;
 	unsigned int tmp = 0;
 
@@ -4734,17 +4725,12 @@ static void config_hdmi20_tx(enum hdmi_vic vic,
 	hdmitx_wr_reg(HDMITX_DWC_TX_BCBDATA1, 0x00);
 
 	/* Configure Color Space Converter */
-	csc_en  = (input_color_format != output_color_format) ? 1 : 0;
-
-	data32  = 0;
-	data32 |= (csc_en   << 0);
-	hdmitx_wr_reg(HDMITX_DWC_MC_FLOWCTRL, data32);
-
 	data32  = 0;
 	data32 |= ((((input_color_format == COLORSPACE_YUV422) &&
 		(output_color_format != COLORSPACE_YUV422)) ? 2 : 0) << 4);
 	hdmitx_wr_reg(HDMITX_DWC_CSC_CFG, data32);
-	hdmitx_csc_config(input_color_format, output_color_format, color_depth);
+	hdmitx_csc_config(hdev, input_color_format, output_color_format,
+		color_depth);
 	/* The time of the LG49UF6600 TV processing AVI infoframe is particular.
 	 * If don't sleep for 200ms, the color of video will turn
 	 * magenta or green with low probability.
@@ -5011,9 +4997,8 @@ static void config_hdmi20_tx(enum hdmi_vic vic,
 	/* Active Format Aspect Ratio R3~R0 Same as picture aspect ratio */
 	hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF1, 0x8, 0, 4);
 
-	hdmitx_set_avi_colorimetry(para);
-	if (hdev->hdr_color_feature == C_BT2020)
-		hdev->hwop.cntlconfig(hdev, CONF_AVI_BT2020, SET_AVI_BT2020);
+	hdmitx_set_avi_colorimetry(hdev, hdev->hdr_color_feature == C_BT2020 ?
+				  SET_AVI_BT2020 : CLR_AVI_BT2020);
 
 	data32  = 0;
 	data32 |= (((0 == COLORRANGE_FUL) ? 1 : 0) << 2);
@@ -5312,7 +5297,123 @@ static void config_hdmi20_tx(enum hdmi_vic vic,
 	hd_write_reg(P_ENCP_VIDEO_EN, 1); /* enable it finially */
 } /* config_hdmi20_tx */
 
-static void hdmitx_csc_config(unsigned char input_color_format,
+/* Limited-range YCbCr -> Limited-range RGB (219/224 chroma scale) DWC CSC
+ * coefficients in 15-bit two's complement with csc_scale = 1 (Q13, 1.0 = 0x2000).
+ * Row A = G, Row B = R, Row C = B; each row's (c2 + c3) is even so the 12-bit
+ * neutral offset c4_12b = -(c2 + c3) / 2 preserves gray with zero drift.
+ */
+struct hdmitx_csc_yuv_to_rgb_table {
+	u16 a1, a2, a3, a4_8, a4_10, a4_12;
+	u16 b1, b2, b3, b4_8, b4_10, b4_12;
+	u16 c1, c2, c3, c4_8, c4_10, c4_12;
+};
+
+static const struct hdmitx_csc_yuv_to_rgb_table hdmitx_csc_yuv_to_rgb[] = {
+	[HDMITX_CSC_BT601] = {
+		0x2000, 0x69a8, 0x753c, 0x0109, 0x0424, 0x108e,
+		0x2000, 0x2bdc, 0x0000, 0x7ea1, 0x7a84, 0x6a12,
+		0x2000, 0x0000, 0x3770, 0x7e44, 0x7912, 0x6448,
+	},
+	[HDMITX_CSC_BT709] = {
+		0x2000, 0x715b, 0x7a23, 0x00a4, 0x0290, 0x0a41,
+		0x2000, 0x3144, 0x0000, 0x7e76, 0x79d8, 0x675e,
+		0x2000, 0x0000, 0x3a0e, 0x7e30, 0x78be, 0x62f9,
+	},
+	[HDMITX_CSC_BT2020] = {
+		0x2000, 0x6e20, 0x7ada, 0x00b8, 0x02e1, 0x0b83,
+		0x2000, 0x2e22, 0x0000, 0x7e8f, 0x7a3c, 0x68ef,
+		0x2000, 0x0000, 0x3adc, 0x7e29, 0x78a4, 0x6292,
+	},
+};
+
+static unsigned long hdmitx_csc_pick_offset(u16 o8, u16 o10, u16 o12,
+	unsigned char color_depth)
+{
+	if (color_depth == COLORDEPTH_30B)
+		return o10;
+	if (color_depth == COLORDEPTH_36B || color_depth == COLORDEPTH_48B)
+		return o12;
+	return o8;
+}
+
+static void hdmitx_csc_write_coeffs(
+	unsigned long a1, unsigned long a2, unsigned long a3, unsigned long a4,
+	unsigned long b1, unsigned long b2, unsigned long b3, unsigned long b4,
+	unsigned long c1, unsigned long c2, unsigned long c3, unsigned long c4)
+{
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_A1_MSB, (a1 >> 8) & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_A1_LSB, a1 & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_A2_MSB, (a2 >> 8) & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_A2_LSB, a2 & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_A3_MSB, (a3 >> 8) & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_A3_LSB, a3 & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_A4_MSB, (a4 >> 8) & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_A4_LSB, a4 & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_B1_MSB, (b1 >> 8) & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_B1_LSB, b1 & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_B2_MSB, (b2 >> 8) & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_B2_LSB, b2 & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_B3_MSB, (b3 >> 8) & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_B3_LSB, b3 & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_B4_MSB, (b4 >> 8) & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_B4_LSB, b4 & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_C1_MSB, (c1 >> 8) & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_C1_LSB, c1 & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_C2_MSB, (c2 >> 8) & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_C2_LSB, c2 & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_C3_MSB, (c3 >> 8) & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_C3_LSB, c3 & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_C4_MSB, (c4 >> 8) & 0xff);
+	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_C4_LSB, c4 & 0xff);
+}
+
+static void hdmitx_csc_write_yuv_to_rgb(enum hdmitx_csc_std std,
+	unsigned char color_depth)
+{
+	const struct hdmitx_csc_yuv_to_rgb_table *t;
+
+	t = &hdmitx_csc_yuv_to_rgb[std];
+	hdmitx_csc_write_coeffs(
+		t->a1, t->a2, t->a3,
+		hdmitx_csc_pick_offset(t->a4_8, t->a4_10, t->a4_12, color_depth),
+		t->b1, t->b2, t->b3,
+		hdmitx_csc_pick_offset(t->b4_8, t->b4_10, t->b4_12, color_depth),
+		t->c1, t->c2, t->c3,
+		hdmitx_csc_pick_offset(t->c4_8, t->c4_10, t->c4_12, color_depth));
+}
+
+static void hdmitx_set_avi_colorimetry(struct hdmitx_dev *hdev, unsigned int cmd)
+{
+	enum hdmitx_csc_std std;
+	unsigned long flags;
+
+	spin_lock_irqsave(&hdmitx_csc_lock, flags);
+	if (cmd == SET_AVI_NO_CM) {
+		hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF1, 0, 6, 2);
+		hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF2, 0, 4, 3);
+	} else if (cmd == SET_AVI_BT2020 ||
+		   (cmd == CLR_AVI_BT2020 && hdev->para)) {
+		std = cmd == SET_AVI_BT2020 ? HDMITX_CSC_BT2020 :
+		      hdmitx_default_csc_std(hdev);
+		/* The AVI colorimetry encodings are 1 (601), 2 (709), 3 (extended). */
+		hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF1, std + 1, 6, 2);
+		hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF2,
+				    std == HDMITX_CSC_BT2020 ? 6 : 0, 4, 3);
+		if (hdev->para && hdev->para->cs == COLORSPACE_RGB444 &&
+		    (hdmitx_rd_reg(HDMITX_DWC_MC_FLOWCTRL) & 1) &&
+		    hdmitx_rd_reg(HDMITX_DWC_CSC_COEF_A2_MSB) !=
+			    hdmitx_csc_yuv_to_rgb[std].a2 >> 8) {
+			/* Preserve the active CSC depth, including forced 8-bit DVI. */
+			unsigned int depth = hdmitx_rd_reg(HDMITX_DWC_CSC_SCALE) >> 4;
+
+			hdmitx_csc_write_yuv_to_rgb(std, depth);
+		}
+	}
+	spin_unlock_irqrestore(&hdmitx_csc_lock, flags);
+}
+
+static void hdmitx_csc_config(struct hdmitx_dev *hdev,
+			unsigned char input_color_format,
 			unsigned char output_color_format,
 			unsigned char color_depth)
 {
@@ -5323,97 +5424,60 @@ static void hdmitx_csc_config(unsigned char input_color_format,
 	unsigned long csc_coeff_b1, csc_coeff_b2, csc_coeff_b3, csc_coeff_b4;
 	unsigned long csc_coeff_c1, csc_coeff_c2, csc_coeff_c3, csc_coeff_c4;
 	unsigned long data32;
+	unsigned long flags;
 
+	spin_lock_irqsave(&hdmitx_csc_lock, flags);
 	conv_en = (((input_color_format  == COLORSPACE_RGB444) ||
 		(output_color_format == COLORSPACE_RGB444)) &&
 		(input_color_format  != output_color_format)) ? 1 : 0;
 
-	if (conv_en) {
-		if (output_color_format == COLORSPACE_RGB444) {
-			csc_coeff_a1 = 0x2000;
-			csc_coeff_a2 = 0x6926;
-			csc_coeff_a3 = 0x74fd;
-			csc_coeff_a4 = (color_depth == COLORDEPTH_24B) ?
-				0x010e :
-			(color_depth == COLORDEPTH_30B) ? 0x043b :
-			(color_depth == COLORDEPTH_36B) ? 0x10ee :
-			(color_depth == COLORDEPTH_48B) ? 0x10ee : 0x010e;
-		csc_coeff_b1 = 0x2000;
-		csc_coeff_b2 = 0x2cdd;
-		csc_coeff_b3 = 0x0000;
-		csc_coeff_b4 = (color_depth == COLORDEPTH_24B) ? 0x7e9a :
-			(color_depth == COLORDEPTH_30B) ? 0x7a65 :
-			(color_depth == COLORDEPTH_36B) ? 0x6992 :
-			(color_depth == COLORDEPTH_48B) ? 0x6992 : 0x7e9a;
-		csc_coeff_c1 = 0x2000;
-		csc_coeff_c2 = 0x0000;
-		csc_coeff_c3 = 0x38b4;
-		csc_coeff_c4 = (color_depth == COLORDEPTH_24B) ? 0x7e3b :
-			(color_depth == COLORDEPTH_30B) ? 0x78ea :
-			(color_depth == COLORDEPTH_36B) ? 0x63a6 :
-			(color_depth == COLORDEPTH_48B) ? 0x63a6 : 0x7e3b;
-		csc_scale = 1;
-	} else { /* input_color_format == COLORSPACE_RGB444 */
-		csc_coeff_a1 = 0x2591;
-		csc_coeff_a2 = 0x1322;
-		csc_coeff_a3 = 0x074b;
-		csc_coeff_a4 = 0x0000;
-		csc_coeff_b1 = 0x6535;
-		csc_coeff_b2 = 0x2000;
-		csc_coeff_b3 = 0x7acc;
-		csc_coeff_b4 = (color_depth == COLORDEPTH_24B) ? 0x0200 :
-			(color_depth == COLORDEPTH_30B) ? 0x0800 :
-			(color_depth == COLORDEPTH_36B) ? 0x2000 :
-			(color_depth == COLORDEPTH_48B) ? 0x2000 : 0x0200;
-		csc_coeff_c1 = 0x6acd;
-		csc_coeff_c2 = 0x7534;
-		csc_coeff_c3 = 0x2000;
-		csc_coeff_c4 = (color_depth == COLORDEPTH_24B) ? 0x0200 :
-			(color_depth == COLORDEPTH_30B) ? 0x0800 :
-			(color_depth == COLORDEPTH_36B) ? 0x2000 :
-			(color_depth == COLORDEPTH_48B) ? 0x2000 : 0x0200;
-		csc_scale = 0;
-	}
-	} else {
-		csc_coeff_a1 = 0x2000;
-		csc_coeff_a2 = 0x0000;
-		csc_coeff_a3 = 0x0000;
-		csc_coeff_a4 = 0x0000;
-		csc_coeff_b1 = 0x0000;
-		csc_coeff_b2 = 0x2000;
-		csc_coeff_b3 = 0x0000;
-		csc_coeff_b4 = 0x0000;
-		csc_coeff_c1 = 0x0000;
-		csc_coeff_c2 = 0x0000;
-		csc_coeff_c3 = 0x2000;
-		csc_coeff_c4 = 0x0000;
-		csc_scale = 1;
-	}
+	if (conv_en && output_color_format == COLORSPACE_RGB444) {
+		enum hdmitx_csc_std std = hdev->hdr_color_feature == C_BT2020 ?
+					  HDMITX_CSC_BT2020 : hdmitx_default_csc_std(hdev);
 
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_A1_MSB, (csc_coeff_a1>>8)&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_A1_LSB, csc_coeff_a1&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_A2_MSB, (csc_coeff_a2>>8)&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_A2_LSB, csc_coeff_a2&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_A3_MSB, (csc_coeff_a3>>8)&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_A3_LSB, csc_coeff_a3&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_A4_MSB, (csc_coeff_a4>>8)&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_A4_LSB, csc_coeff_a4&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_B1_MSB, (csc_coeff_b1>>8)&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_B1_LSB, csc_coeff_b1&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_B2_MSB, (csc_coeff_b2>>8)&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_B2_LSB, csc_coeff_b2&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_B3_MSB, (csc_coeff_b3>>8)&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_B3_LSB, csc_coeff_b3&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_B4_MSB, (csc_coeff_b4>>8)&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_B4_LSB, csc_coeff_b4&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_C1_MSB, (csc_coeff_c1>>8)&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_C1_LSB, csc_coeff_c1&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_C2_MSB, (csc_coeff_c2>>8)&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_C2_LSB, csc_coeff_c2&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_C3_MSB, (csc_coeff_c3>>8)&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_C3_LSB, csc_coeff_c3&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_C4_MSB, (csc_coeff_c4>>8)&0xff);
-	hdmitx_wr_reg(HDMITX_DWC_CSC_COEF_C4_LSB, csc_coeff_c4&0xff);
+		hdmitx_csc_write_yuv_to_rgb(std, color_depth);
+		csc_scale = 1;
+	} else {
+		if (conv_en) { /* input_color_format == COLORSPACE_RGB444 */
+			csc_coeff_a1 = 0x2591;
+			csc_coeff_a2 = 0x1322;
+			csc_coeff_a3 = 0x074b;
+			csc_coeff_a4 = 0x0000;
+			csc_coeff_b1 = 0x6535;
+			csc_coeff_b2 = 0x2000;
+			csc_coeff_b3 = 0x7acc;
+			csc_coeff_b4 = (color_depth == COLORDEPTH_24B) ? 0x0200 :
+				(color_depth == COLORDEPTH_30B) ? 0x0800 :
+				(color_depth == COLORDEPTH_36B) ? 0x2000 :
+				(color_depth == COLORDEPTH_48B) ? 0x2000 : 0x0200;
+			csc_coeff_c1 = 0x6acd;
+			csc_coeff_c2 = 0x7534;
+			csc_coeff_c3 = 0x2000;
+			csc_coeff_c4 = (color_depth == COLORDEPTH_24B) ? 0x0200 :
+				(color_depth == COLORDEPTH_30B) ? 0x0800 :
+				(color_depth == COLORDEPTH_36B) ? 0x2000 :
+				(color_depth == COLORDEPTH_48B) ? 0x2000 : 0x0200;
+			csc_scale = 0;
+		} else {
+			csc_coeff_a1 = 0x2000;
+			csc_coeff_a2 = 0x0000;
+			csc_coeff_a3 = 0x0000;
+			csc_coeff_a4 = 0x0000;
+			csc_coeff_b1 = 0x0000;
+			csc_coeff_b2 = 0x2000;
+			csc_coeff_b3 = 0x0000;
+			csc_coeff_b4 = 0x0000;
+			csc_coeff_c1 = 0x0000;
+			csc_coeff_c2 = 0x0000;
+			csc_coeff_c3 = 0x2000;
+			csc_coeff_c4 = 0x0000;
+			csc_scale = 1;
+		}
+		hdmitx_csc_write_coeffs(
+			csc_coeff_a1, csc_coeff_a2, csc_coeff_a3, csc_coeff_a4,
+			csc_coeff_b1, csc_coeff_b2, csc_coeff_b3, csc_coeff_b4,
+			csc_coeff_c1, csc_coeff_c2, csc_coeff_c3, csc_coeff_c4);
+	}
 
 	data32 = 0;
 	data32 |= (color_depth  << 4);  /* [7:4] csc_color_depth */
@@ -5443,6 +5507,7 @@ static void hdmitx_csc_config(unsigned char input_color_format,
 		((rgb_ycc_indicator & 0x4) >> 2), 7, 1);
 	hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF0,
 		(rgb_ycc_indicator & 0x3), 0, 2);
+	spin_unlock_irqrestore(&hdmitx_csc_lock, flags);
 }   /* hdmitx_csc_config */
 
 static void hdmitx_set_hw(struct hdmitx_dev *hdev)

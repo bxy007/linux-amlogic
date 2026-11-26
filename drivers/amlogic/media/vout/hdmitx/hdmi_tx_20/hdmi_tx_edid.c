@@ -915,6 +915,8 @@ static void _Edid_ParsingVendSpec(struct dv_info *dv,
 	length = dat[pos] & 0x1f;
 	pos++;
 
+	if (length < 4) /* Extended tag and three-byte OUI. */
+		return;
 	if (dat[pos] != 1) {
 		pr_info("hdmitx: edid: parsing fail %s[%d]\n", __func__,
 			__LINE__);
@@ -929,6 +931,8 @@ static void _Edid_ParsingVendSpec(struct dv_info *dv,
 
 /*HDR10+ use vsvdb*/
 	if (ieeeoui == HDR10_PLUS_IEEE_OUI) {
+		if (length < 5)
+			return;
 		memset(hdr10_plus, 0, sizeof(struct hdr10_plus_info));
 		hdr10_plus->length = length;
 		hdr10_plus->ieeeoui = ieeeoui;
@@ -959,11 +963,25 @@ static void _Edid_ParsingVendSpec(struct dv_info *dv,
 	if (ieeeoui == DV_IEEE_OUI) {
 		/* it is a Dovi block*/
 		memset(dv, 0, sizeof(struct dv_info));
+		dv->ieeeoui = ieeeoui;
+		if (length < 5) {
+			dv->block_flag = ERROR_LENGTH;
+			return;
+		}
+		dv->ver = (dat[pos] >> 5) & 0x7;
+		if (length + 1 > sizeof(dv->rawdata)) {
+			if (dv->ver != 2) {
+				dv->block_flag = ERROR_LENGTH;
+				return;
+			}
+			/* Extended V2 blocks share the same 11-byte base payload.
+			 * Keep a self-contained block in the fixed driver ABI. */
+			length = 0x0b;
+		}
 		dv->block_flag = CORRECT;
 		dv->length = length;
-		memcpy(dv->rawdata, dat, dv->length + 1);
-		dv->ieeeoui = ieeeoui;
-		dv->ver = (dat[pos] >> 5) & 0x7;
+		memcpy(dv->rawdata, dat, length + 1);
+		dv->rawdata[0] = (dv->rawdata[0] & 0xe0) | length;
 		if ((dv->ver) > 2) {
 			dv->block_flag = ERROR_VER;
 			return;

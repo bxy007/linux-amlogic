@@ -2766,6 +2766,10 @@ void enable_osd_path(int on, int shadow_mode)
 }
 EXPORT_SYMBOL(enable_osd_path);
 
+/* VPP_MATRIX_COEF* stores signed 13-bit coefficients. */
+#define DVLL_COEF_MIN (-4096)
+#define DVLL_COEF_MAX 4095
+
 /* coeff: pointer to target coeff array */
 /* bits: how many bits for target coeff, could be 10 ~ 12, default 10 */
 static int32_t *post_mtx_backup;
@@ -2780,6 +2784,8 @@ int enable_rgb_to_yuv_matrix_for_dvll(
 	uint32_t coeff01, coeff23, coeff45, coeff67, coeff89;
 	uint32_t scale, shift, offset[3];
 	int32_t *coeff = dvll_RGB_to_YUV709l_coeff;
+	int32_t orig[12];
+	int32_t raw_mul;
 
 	if ((bits < 10) || (bits > 12))
 		return -1;
@@ -2806,38 +2812,129 @@ int enable_rgb_to_yuv_matrix_for_dvll(
 
 		coeff[0] = coeff[1] = coeff[2] = 0; /* pre offset */
 
-		coeff[5] = (int32_t)((coeff01 & 0xffff) << 16) >> 16;
-		coeff[3] = (int32_t)coeff01 >> 16;
-		coeff[4] = (int32_t)((coeff23 & 0xffff) << 16) >> 16;
-		coeff[8] = (int32_t)coeff23 >> 16;
-		coeff[6] = (int32_t)((coeff45 & 0xffff) << 16) >> 16;
-		coeff[7] = (int32_t)coeff45 >> 16;
-		coeff[11] = (int32_t)((coeff67 & 0xffff) << 16) >> 16;
-		coeff[9] = (int32_t)coeff67 >> 16;
-		coeff[10] = (int32_t)((coeff89 & 0xffff) << 16) >> 16;
+		orig[5] = (int32_t)((coeff01 & 0xffff) << 16) >> 16;
+		orig[3] = (int32_t)coeff01 >> 16;
+		orig[4] = (int32_t)((coeff23 & 0xffff) << 16) >> 16;
+		orig[8] = (int32_t)coeff23 >> 16;
+		orig[6] = (int32_t)((coeff45 & 0xffff) << 16) >> 16;
+		orig[7] = (int32_t)coeff45 >> 16;
+		orig[11] = (int32_t)((coeff67 & 0xffff) << 16) >> 16;
+		orig[9] = (int32_t)coeff67 >> 16;
+		orig[10] = (int32_t)((coeff89 & 0xffff) << 16) >> 16;
 
 		if (scale > 12) {
+			int32_t half;
+
 			shift = scale - 12;
-			for (i = 3; i < 12; i++)
-				coeff[i] =
-					(coeff[i] + (1 << (shift - 1)))
-					>> shift;
+			raw_mul = 1 << shift;
+			half = 1 << (shift - 1);
+			for (i = 3; i < 12; i++) {
+				int32_t v = orig[i];
+
+				coeff[i] = (v >= 0) ? ((v + half) >> shift)
+						    : -((-v + half) >> shift);
+			}
 		} else if (scale < 12) {
-			shift = 12 - scale;
+			int32_t up = 1 << (12 - scale);
+
+			raw_mul = 1;
+			for (i = 3; i < 12; i++) {
+				orig[i] *= up;
+				coeff[i] = orig[i];
+			}
+		} else {
+			raw_mul = 1;
 			for (i = 3; i < 12; i++)
-				coeff[i] <<= shift;
+				coeff[i] = orig[i];
 		}
+
+		for (i = 3; i < 12; i++)
+			coeff[i] = clamp_t(s32, coeff[i], DVLL_COEF_MIN, DVLL_COEF_MAX);
 
 		/* post offset */
 		coeff[18] = offset[0];
 		coeff[19] = offset[1];
 		coeff[20] = offset[2];
 
-		coeff[5] =
-			((coeff[3] + coeff[4] + coeff[5]) & 0xfffe)
-			- coeff[3] - coeff[4];
-		coeff[8] = 0 - coeff[6] - coeff[7];
-		coeff[11] = 0 - coeff[9] - coeff[10];
+		/* Row 0 (Y) needs an even sum so the S12->U12 offset adjustment
+		 * (0x1000 - sum) >> 1 is exact; pick the single +-1 tweak with
+		 * minimum quantization error against the pre-shift Q15 weights.
+		 */
+		if ((coeff[3] + coeff[4] + coeff[5]) & 1) {
+			int32_t raw_sum = orig[3] + orig[4] + orig[5];
+			int32_t cur_sum = coeff[3] + coeff[4] + coeff[5];
+			int32_t best_col = 5, best_delta = -1;
+			int32_t best_err = 0x7fffffff, best_sum_err = 0x7fffffff;
+			int32_t col, delta;
+
+			for (col = 3; col < 6; col++) {
+				for (delta = -1; delta <= 1; delta += 2) {
+					int32_t candidate = coeff[col] + delta;
+					int32_t err, sum_err;
+
+					if (candidate < DVLL_COEF_MIN || candidate > DVLL_COEF_MAX)
+						continue;
+					err = delta * (coeff[col] * raw_mul - orig[col]);
+					sum_err = abs((cur_sum + delta) * raw_mul - raw_sum);
+
+					if (err < best_err ||
+					    (err == best_err && sum_err < best_sum_err)) {
+						best_err = err;
+						best_sum_err = sum_err;
+						best_col = col;
+						best_delta = delta;
+					}
+				}
+			}
+			coeff[best_col] += best_delta;
+		}
+
+		/* Rows 1 & 2 (Cb, Cr) must sum to 0 for exact neutral chroma;
+		 * distribute any rounding residual to the lowest-error column.
+		 */
+		for (i = 6; i < 12; i += 3) {
+			int32_t sum = coeff[i] + coeff[i + 1] + coeff[i + 2];
+			int32_t guard = 0;
+
+			while (sum != 0 && guard < 8) {
+				int32_t delta = (sum > 0) ? -1 : 1;
+				int32_t best_col = i + 2;
+				int32_t best_err = 0x7fffffff;
+				int32_t col;
+
+				for (col = i; col < i + 3; col++) {
+					int32_t candidate = coeff[col] + delta;
+					int32_t err;
+
+					if (candidate < DVLL_COEF_MIN || candidate > DVLL_COEF_MAX)
+						continue;
+					err = delta * (coeff[col] * raw_mul - orig[col]);
+
+					if (err < best_err) {
+						best_err = err;
+						best_col = col;
+					}
+				}
+				coeff[best_col] += delta;
+				sum += delta;
+				guard++;
+			}
+			if (sum != 0) {
+				/* Non-neutral input can leave a large residual. Keep
+				 * the correction bounded even if a column saturates.
+				 */
+				int col;
+
+				for (col = i + 2; sum && col >= i; col--) {
+					int32_t old = coeff[col];
+
+					coeff[col] = clamp_t(s32, old - sum,
+							     DVLL_COEF_MIN, DVLL_COEF_MAX);
+					sum += coeff[col] - old;
+				}
+			}
+		}
+
 		coeff[18] -= (0x1000 - coeff[3] - coeff[4] - coeff[5]) >> 1;
 
 		coeff[22] = 2;
@@ -2857,7 +2954,7 @@ int enable_rgb_to_yuv_matrix_for_dvll(
 		set_vpp_matrix(VPP_MATRIX_OSD,
 			cur_osd_mtx, CSC_OFF);
 		set_vpp_matrix(VPP_MATRIX_VD1,
-			vd1_mtx_backup, cur_vd1_on);
+			vd1_mtx_backup, vd1_on_backup);
 		set_vpp_matrix(VPP_MATRIX_POST,
 			post_mtx_backup, post_on_backup);
 		vpp_set_mtx_en_write();
