@@ -3,7 +3,11 @@ Standard Dolby Vision direct target IPT experiment
 
 ``dv_std_ipt`` is a default-off SC2/G12 standard-DV experiment. It selects the
 direct-output-IPT recipe previously tested as mark14. It is separate from
-``dv_std_ycc``; an explicitly requested YCC experiment takes precedence.
+``dv_std_ycc``; when both are enabled, YCC takes precedence for YCbCr sources,
+while IPT-encoded sources (``signal_color_space == 2``, reported by
+``dv_std_ycc_status`` as ``reason=source_ipt``) are tried on direct IPT on
+the same VSYNC. The original STDV path handles unsupported sources and
+direct-route validation failures.
 
 Control and scope
 -----------------
@@ -21,7 +25,9 @@ can enter this route. After a route transition, the driver waits two VSYNCs
 before reading back the Core 1/2/3 control and scale registers. It also checks
 Core 1 normalization when ``bypass_csc1=1``. A mismatch on the current request
 restores native STDV and sets ``reason=hw_verify_failed``. A new source epoch
-or toggling the request lets the driver try the route again.
+or a change to the route request permits another attempt. An explicit change
+between IPT-only and YCC-preferred output renews the IPT request. Rewriting
+the current setting preserves the failure.
 LLDV, DV-as-HDR10, source RGB, non-matching P5 bases, non-PQ graphics, debug
 overrides and unsupported matrices retain the original route. No LLDV/HDR10
 optimization is implied.
@@ -29,9 +35,14 @@ optimization is implied.
 ``enabled`` is the request, ``active`` is the last submitted route,
 ``bypass_csc1`` indicates the Profile 5 unit-bypass sub-route, and
 ``request`` / ``handled`` track asynchronous requests. The status also gives a
-fallback reason, error and source epoch/serial. A submission is not an
-independent hardware-VSYNC acknowledgement. ``gui_qualified=0`` deliberately
-remains set: geometric rebase is not full graphics, alpha or optical approval.
+fallback reason, error and source epoch/serial. Both status nodes expose
+``verify_pending`` while the selected route awaits register readback.
+``dv_std_ycc_status`` includes ``ipt_enabled``, ``ipt_active``,
+``ipt_reason``, ``ipt_request`` and ``ipt_handled`` so the reader can
+check both routes from a single submission. Hardware confirmation of an
+active route requires matching request and handled counters and
+``verify_pending=0``. ``gui_qualified=0`` records the experimental status
+of the direct IPT graphics path.
 
 Parameter construction
 ----------------------
@@ -69,9 +80,11 @@ are retained. There is no CPU pixel conversion or decoded-frame copy.
 The original algorithm software caches remain original. A basis transition
 forces all three cores together, including restoration. Retained-picture/OSD
 updates use the matching source epoch; seek, stop, engine-off and mode changes
-invalidate it. YCC selection from the same submission is also considered when
-choosing IPT, so a concurrent YCC-disable cannot combine YCC metadata with IPT
-matrices. Requests blocked by the existing core-setting debug flag are retried.
+invalidate it. Each frame snapshots both route requests under one lock. A
+policy change during preparation is applied on the following VSYNC, allowing
+a supported P5 frame to stay on direct IPT through an IPT-only to
+YCC-preferred switch. Requests blocked by the existing core-setting debug
+flag are retried.
 
 Known experimental limits
 -------------------------

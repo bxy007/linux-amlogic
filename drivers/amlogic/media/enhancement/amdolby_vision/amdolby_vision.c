@@ -881,7 +881,8 @@ static u64 dv_std_ycc_cvm_uploads;
 /* Standard-DV direct output IPT shares the frame-matched source cache above,
  * but has a separate request/state. Native algorithm results and metadata stay
  * untouched; Core1/Core2 CVMs are bypassed.
- * The older explicitly selected YCC experiment takes precedence. */
+ * When both YCC and IPT are enabled, YCC takes precedence for YCbCr sources,
+ * while IPT-encoded sources (signal_color_space == 2) fall back to direct IPT. */
 static bool dv_std_ipt_enabled;
 static bool dv_std_ipt_active;
 static bool dv_std_ipt_bypass_csc1;
@@ -947,11 +948,12 @@ static int dv_std_ipt_status_get(char *buf, const struct kernel_param *kp)
 
 	spin_lock_irqsave(&dv_std_ycc_lock, flags);
 	len = scnprintf(buf, PAGE_SIZE,
-		"experimental=1 gui_qualified=0 route=direct_ipt enabled=%u active=%u bypass_csc1=%u reason=%s error=%d request=%u handled=%u epoch=%u source=%llu cvm=0 metadata_unchanged=1\n",
+		"experimental=1 gui_qualified=0 route=direct_ipt enabled=%u active=%u bypass_csc1=%u reason=%s error=%d request=%u handled=%u epoch=%u source=%llu cvm=0 metadata_unchanged=1 verify_pending=%u\n",
 		dv_std_ipt_enabled, dv_std_ipt_active, dv_std_ipt_bypass_csc1,
 		dv_std_ipt_reason, dv_std_ipt_error, dv_std_ipt_request,
 		dv_std_ipt_handled_request, dv_std_ycc_epoch,
-		(unsigned long long)dv_std_ycc_committed_source.serial);
+		(unsigned long long)dv_std_ycc_committed_source.serial,
+		dv_std_hw_verify.pending);
 	spin_unlock_irqrestore(&dv_std_ycc_lock, flags);
 	return len;
 }
@@ -983,6 +985,10 @@ static int dv_std_ycc_enable_set(const char *val, const struct kernel_param *kp)
 		dv_std_ycc_enabled = enabled;
 		dv_std_ycc_hw_failed = false;
 		dv_std_ycc_request++;
+		if (dv_std_ipt_enabled || dv_std_ipt_active) {
+			dv_std_ipt_hw_failed = false;
+			dv_std_ipt_request++;
+		}
 	}
 	spin_unlock_irqrestore(&dv_std_ycc_lock, flags);
 	dolby_vision_set_toggle_flag(1);
@@ -1002,13 +1008,16 @@ static int dv_std_ycc_status_get(char *buf, const struct kernel_param *kp)
 
 	spin_lock_irqsave(&dv_std_ycc_lock, flags);
 	len = scnprintf(buf, PAGE_SIZE,
-		"experimental=1 video_only=0 gui_qualified=1 route=unit_mode1 enabled=%u active=%u reason=%s error=%d request=%u handled=%u epoch=%u source=%llu cvm=%u y_offset=%u cvm_uploads=%llu\n",
+		"experimental=1 video_only=0 gui_qualified=1 route=unit_mode1 enabled=%u active=%u reason=%s error=%d request=%u handled=%u epoch=%u source=%llu cvm=%u y_offset=%u cvm_uploads=%llu "
+		"verify_pending=%u ipt_enabled=%u ipt_active=%u ipt_reason=%s ipt_request=%u ipt_handled=%u\n",
 		dv_std_ycc_enabled, dv_std_ycc_active, dv_std_ycc_reason,
 		dv_std_ycc_error, dv_std_ycc_request,
 		dv_std_ycc_handled_request, dv_std_ycc_epoch,
 		(unsigned long long)dv_std_ycc_committed_source.serial,
 		dv_std_ycc_cvm_active, dv_std_ycc_last_y_offset,
-		(unsigned long long)READ_ONCE(dv_std_ycc_cvm_uploads));
+		(unsigned long long)READ_ONCE(dv_std_ycc_cvm_uploads),
+		dv_std_hw_verify.pending, dv_std_ipt_enabled, dv_std_ipt_active,
+		dv_std_ipt_reason, dv_std_ipt_request, dv_std_ipt_handled_request);
 	spin_unlock_irqrestore(&dv_std_ycc_lock, flags);
 	return len;
 }
@@ -3175,11 +3184,22 @@ static inline void source_meta_copy(
 }
 
 struct dv_std_ycc_submission {
+	bool requested;
 	bool active;
 	bool changed;
 	bool cvm_active;
 	bool native_refresh;
+	bool source_ipt;
 	u32 request;
+	u32 epoch;
+	/* Keep both direct routes on the same VSYNC policy snapshot. */
+	struct {
+		u32 request;
+		bool enabled;
+		bool was_active;
+		bool was_bypass_csc1;
+		bool hw_failed;
+	} ipt;
 	const char *reason;
 	int error;
 };
@@ -3217,17 +3237,23 @@ static struct dv_std_ycc_submission dv_std_ycc_prepare(int enable,
 	struct dv_std_ycc_submission submit = {0};
 	struct dv_std_ycc_input in;
 	unsigned long flags;
-	bool requested, was_active, colour_valid;
+	bool hw_failed, was_active, colour_valid;
 	bool old_bypass_csc1, old_cvm_active;
 	u8 old_colour[sizeof(dv_std_ycc_last_colour)];
 	u16 old_y_offset;
-	u32 epoch, len, old_core3_mode;
+	u32 len, old_core3_mode;
 
 	spin_lock_irqsave(&dv_std_ycc_lock, flags);
-	requested = dv_std_ycc_enabled;
+	submit.requested = dv_std_ycc_enabled;
 	submit.request = dv_std_ycc_request;
 	was_active = dv_std_ycc_active;
-	epoch = dv_std_ycc_epoch;
+	hw_failed = dv_std_ycc_hw_failed;
+	submit.epoch = dv_std_ycc_epoch;
+	submit.ipt.request = dv_std_ipt_request;
+	submit.ipt.enabled = dv_std_ipt_enabled;
+	submit.ipt.was_active = dv_std_ipt_active;
+	submit.ipt.was_bypass_csc1 = dv_std_ipt_bypass_csc1;
+	submit.ipt.hw_failed = dv_std_ipt_hw_failed;
 	dv_std_ycc_source_work = dv_std_ycc_pending_source.present ?
 		dv_std_ycc_pending_source : dv_std_ycc_committed_source;
 	colour_valid = dv_std_ycc_last_colour_valid;
@@ -3239,13 +3265,13 @@ static struct dv_std_ycc_submission dv_std_ycc_prepare(int enable,
 	spin_unlock_irqrestore(&dv_std_ycc_lock, flags);
 
 	submit.reason = "disabled";
-	if (!requested)
+	if (!submit.requested)
 		goto done;
 	submit.reason = "idle";
 	if (!enable || !hsize || !vsize)
 		goto done;
 	submit.reason = "hw_verify_failed";
-	if (READ_ONCE(dv_std_ycc_hw_failed))
+	if (hw_failed)
 		goto done;
 	submit.reason = "mode";
 	if (!(is_meson_sc2() || is_meson_g12()) || !amdv_multi_dv_mode ||
@@ -3270,8 +3296,15 @@ static struct dv_std_ycc_submission dv_std_ycc_prepare(int enable,
 	    ((u32 *)&new_dovi_setting.dm_reg2)[11] != 1)
 		goto done;
 	submit.reason = "source_unavailable";
-	if (!dv_std_ycc_source_work.valid || dv_std_ycc_source_work.epoch != epoch)
+	if (!dv_std_ycc_source_work.valid || dv_std_ycc_source_work.epoch != submit.epoch)
 		goto done;
+	if (dv_std_ycc_source_work.len >= 71 &&
+	    dv_std_ycc_source_work.metadata[61] == 2) {
+		submit.source_ipt = true;
+		submit.error = DV_STD_YCC_BAD_SOURCE;
+		submit.reason = "source_ipt";
+		goto done;
+	}
 	memset(&in, 0, sizeof(in));
 	in.source_meta = dv_std_ycc_source_work.metadata;
 	in.source_len = dv_std_ycc_source_work.len;
@@ -3321,7 +3354,7 @@ static struct dv_std_ycc_submission dv_std_ycc_prepare(int enable,
 	memset(&dv_std_ycc_private_md, 0, sizeof(dv_std_ycc_private_md));
 	prepare_dv_meta(&dv_std_ycc_private_md, dv_std_ycc_native_payload, len);
 	submit.reason = "source_changed";
-	if (epoch != dv_std_ycc_source_epoch() || !READ_ONCE(dolby_vision_enable))
+	if (submit.epoch != dv_std_ycc_source_epoch() || !READ_ONCE(dolby_vision_enable))
 		goto done;
 	submit.active = true;
 	submit.reason = "active";
@@ -3362,9 +3395,6 @@ static void dv_std_arm_hw_verify(u8 route, u32 request, bool changed,
 static void dv_std_ycc_finish(const struct dv_std_ycc_submission *submit,
 			      unsigned int mask, bool programming_allowed)
 {
-	unsigned long flags;
-
-	spin_lock_irqsave(&dv_std_ycc_lock, flags);
 	if (programming_allowed && (!submit->changed || (mask & 7) == 7)) {
 		dv_std_ycc_active = submit->active;
 		dv_std_ycc_cvm_active = submit->active && submit->cvm_active;
@@ -3390,7 +3420,6 @@ static void dv_std_ycc_finish(const struct dv_std_ycc_submission *submit,
 		 * prevented the setters from submitting anything. Retry on VSYNC. */
 		dv_std_ycc_reason = "settings_blocked";
 	}
-	spin_unlock_irqrestore(&dv_std_ycc_lock, flags);
 }
 
 struct dv_std_ipt_submission {
@@ -3409,35 +3438,23 @@ struct dv_std_ipt_submission {
  */
 static struct dv_std_ipt_submission dv_std_ipt_prepare(int enable,
 						       u32 hsize, u32 vsize,
-						       bool ycc_selected)
+						       const struct dv_std_ycc_submission *ycc)
 {
 	struct dv_std_ipt_submission submit = {0};
 	struct dv_std_ipt_input in;
-	unsigned long flags;
-	bool requested, was_active, was_bypass_csc1, ycc_requested;
-	u32 epoch;
 
-	spin_lock_irqsave(&dv_std_ycc_lock, flags);
-	requested = dv_std_ipt_enabled;
-	was_active = dv_std_ipt_active;
-	was_bypass_csc1 = dv_std_ipt_bypass_csc1;
-	ycc_requested = dv_std_ycc_enabled;
-	submit.request = dv_std_ipt_request;
-	epoch = dv_std_ycc_epoch;
-	spin_unlock_irqrestore(&dv_std_ycc_lock, flags);
+	submit.request = ycc->ipt.request;
 	submit.reason = "disabled";
-	if (!requested)
+	if (!ycc->ipt.enabled)
 		goto done;
 	submit.reason = "ycc_requested";
-	/* The earlier prepare may have selected YCC just before its sysfs
-	 * request was cleared. Never combine its metadata with direct IPT DM. */
-	if (ycc_requested || ycc_selected)
+	if (ycc->requested && !ycc->source_ipt)
 		goto done;
 	submit.reason = "idle";
 	if (!enable || !hsize || !vsize)
 		goto done;
 	submit.reason = "hw_verify_failed";
-	if (READ_ONCE(dv_std_ipt_hw_failed))
+	if (ycc->ipt.hw_failed)
 		goto done;
 	submit.reason = "mode";
 	if (!(is_meson_sc2() || is_meson_g12()) || !amdv_multi_dv_mode ||
@@ -3461,7 +3478,7 @@ static struct dv_std_ipt_submission dv_std_ipt_prepare(int enable,
 	    new_dovi_setting.g_bitdepth != 10)
 		goto done;
 	submit.reason = "source_unavailable";
-	if (!dv_std_ycc_source_work.valid || dv_std_ycc_source_work.epoch != epoch)
+	if (!dv_std_ycc_source_work.valid || dv_std_ycc_source_work.epoch != ycc->epoch)
 		goto done;
 	memset(&in, 0, sizeof(in));
 	in.source_meta = dv_std_ycc_source_work.metadata;
@@ -3483,23 +3500,20 @@ static struct dv_std_ipt_submission dv_std_ipt_prepare(int enable,
 	    !dv_std_ipt_work.bypass_cvm2 || !dv_std_ipt_work.gui_rebased)
 		goto done;
 	submit.reason = "source_changed";
-	if (epoch != dv_std_ycc_source_epoch() || !READ_ONCE(dolby_vision_enable))
+	if (ycc->epoch != dv_std_ycc_source_epoch() || !READ_ONCE(dolby_vision_enable))
 		goto done;
 	submit.active = true;
 	submit.bypass_csc1 = dv_std_ipt_work.bypass_csc1;
 	submit.reason = submit.bypass_csc1 ? "active_p5_bypass" : "active";
 done:
-	submit.changed = (was_active != submit.active) ||
-			 (submit.active && was_bypass_csc1 != submit.bypass_csc1);
+	submit.changed = (ycc->ipt.was_active != submit.active) ||
+			 (submit.active && ycc->ipt.was_bypass_csc1 != submit.bypass_csc1);
 	return submit;
 }
 
 static void dv_std_ipt_finish(const struct dv_std_ipt_submission *submit,
 			      unsigned int mask, bool programming_allowed)
 {
-	unsigned long flags;
-
-	spin_lock_irqsave(&dv_std_ycc_lock, flags);
 	if (programming_allowed && (!submit->changed || (mask & 7) == 7)) {
 		dv_std_ipt_active = submit->active;
 		dv_std_ipt_bypass_csc1 = submit->active && submit->bypass_csc1;
@@ -3515,6 +3529,17 @@ static void dv_std_ipt_finish(const struct dv_std_ipt_submission *submit,
 	} else {
 		dv_std_ipt_reason = "settings_blocked";
 	}
+}
+
+static void dv_std_direct_finish(const struct dv_std_ycc_submission *ycc,
+				 const struct dv_std_ipt_submission *ipt,
+				 unsigned int mask, bool programming_allowed)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dv_std_ycc_lock, flags);
+	dv_std_ycc_finish(ycc, mask, programming_allowed);
+	dv_std_ipt_finish(ipt, mask, programming_allowed);
 	spin_unlock_irqrestore(&dv_std_ycc_lock, flags);
 }
 
@@ -3633,7 +3658,7 @@ static void apply_stb_core_settings
   }
 
   ycc = dv_std_ycc_prepare(enable, h_size, v_size);
-  ipt = dv_std_ipt_prepare(enable, h_size, v_size, ycc.active);
+  ipt = dv_std_ipt_prepare(enable, h_size, v_size, &ycc);
   if (ycc.active) {
     dm1 = dv_std_ycc_work.dm1;
     dm2 = dv_std_ycc_work.dm2;
@@ -3774,8 +3799,7 @@ static void apply_stb_core_settings
         ycc.changed || ipt.changed);
   }
 
-  dv_std_ycc_finish(&ycc, mask, programming_allowed);
-  dv_std_ipt_finish(&ipt, mask, programming_allowed);
+  dv_std_direct_finish(&ycc, &ipt, mask, programming_allowed);
 
   stb_core_setting_update_flag = 0;
   update_flag_more = update_bk;
