@@ -605,6 +605,8 @@ struct vframe_s {
 	char *hdr10p_data_buf;
 
 	bool discard_dv_data;
+	u32 hdr10_l1_session;
+	u64 hdr10_l1_frame_id;
 } /*vframe_t */;
 
 #if 0

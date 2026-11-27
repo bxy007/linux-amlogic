@@ -208,4 +208,42 @@ int parse_sei_and_meta_ext(
 	char *comp_buf);
 void dolby_vision_clear_buf(void);
 
+#ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
+int dv_hdr10_l1_want_dw_mode(u32 signal_type, int w, int h, u32 frame_dur,
+			     bool is_el, bool is_duallayer);
+u32 dv_hdr10_l1_session_begin(void);
+void dv_hdr10_l1_session_end(u32 session_id);
+u32 dv_hdr10_l1_current_reset_seq(void);
+void dv_hdr10_l1_analyze_vframe(struct vframe_s *vf, u32 session_id,
+				u64 frame_id, u32 enqueue_seq, int dw_ratio);
+void dv_hdr10_l1_reset(void);
+#else
+static inline int dv_hdr10_l1_want_dw_mode(u32 signal_type, int w, int h,
+					   u32 frame_dur,
+					   bool is_el, bool is_duallayer)
+{
+	return 0;
+}
+static inline u32 dv_hdr10_l1_session_begin(void)
+{
+	return 0;
+}
+static inline void dv_hdr10_l1_session_end(u32 session_id)
+{
+}
+static inline u32 dv_hdr10_l1_current_reset_seq(void)
+{
+	return 0;
+}
+static inline void dv_hdr10_l1_analyze_vframe(struct vframe_s *vf,
+					      u32 session_id,
+					      u64 frame_id, u32 enqueue_seq,
+					      int dw_ratio)
+{
+}
+static inline void dv_hdr10_l1_reset(void)
+{
+}
+#endif
+
 #endif

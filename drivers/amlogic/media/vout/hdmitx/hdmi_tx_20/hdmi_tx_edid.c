@@ -1046,7 +1046,7 @@ static void _Edid_ParsingVendSpec(struct dv_info *dv,
 				dv->Gx = 0x00 | (dat[pos] >> 1);
 				dv->Ry = 0x40 | ((dat[pos] & 0x1) |
 					((dat[pos + 1] & 0x1) << 1) |
-					((dat[pos + 2] & 0x3) << 2));
+					((dat[pos + 2] & 0x7) << 2));
 				pos++;
 				dv->Gy = 0x80 | (dat[pos] >> 1);
 				pos++;
@@ -1158,7 +1158,7 @@ static int Edid_ParsingY420VDBBlock(struct rx_cap *prxcap,
 {
 	unsigned char tag = 0, ext_tag = 0, data_end = 0;
 	unsigned int pos = 0;
-	int i = 0, found = 0;
+	int i = 0;
 
 	tag = (buf[pos] >> 5) & 0x7;
 	data_end = (buf[pos] & 0x1f)+1;
@@ -1170,20 +1170,22 @@ static int Edid_ParsingY420VDBBlock(struct rx_cap *prxcap,
 
 	pos++;
 	while (pos < data_end) {
+		bool found = false;
+
 		if (prxcap->VIC_count < VIC_MAX_NUM) {
 			for (i = 0; i < prxcap->VIC_count; i++) {
 				if (prxcap->VIC[i] == buf[pos] &&
 				    Y420VicRight(buf[pos])) {
 					prxcap->VIC[i] =
 					HDMITX_VIC420_OFFSET + buf[pos];
-					found = 1;
+					found = true;
 					/* Here we do not break,because
 					 *	some EDID may have the same
 					 *	repeated VICs
 					 */
 				}
 			}
-			if (found == 0) {
+			if (!found) {
 				prxcap->VIC[prxcap->VIC_count] =
 				HDMITX_VIC420_OFFSET + buf[pos];
 				prxcap->VIC_count++;
@@ -2918,29 +2920,6 @@ const char *hdmitx_edid_vic_to_string(enum hdmi_vic vic)
 	return disp_str;
 }
 
-static bool is_rx_support_y420(struct hdmitx_dev *hdev)
-{
-	enum hdmi_vic vic = HDMI_Unknown;
-
-	vic = hdmitx_edid_get_VIC(hdev, "2160p60hz420", 0);
-	if (vic != HDMI_Unknown)
-		return 1;
-
-	vic = hdmitx_edid_get_VIC(hdev, "2160p50hz420", 0);
-	if (vic != HDMI_Unknown)
-		return 1;
-
-	vic = hdmitx_edid_get_VIC(hdev, "smpte60hz420", 0);
-	if (vic != HDMI_Unknown)
-		return 1;
-
-	vic = hdmitx_edid_get_VIC(hdev, "smpte50hz420", 0);
-	if (vic != HDMI_Unknown)
-		return 1;
-
-	return 0;
-}
-
 /* For some TV's EDID, there maybe exist some information ambiguous.
  * Such as EDID declears support 2160p60hz(Y444 8bit), but no valid
  * Max_TMDS_Clock2 to indicate that it can support 5.94G signal.
@@ -2956,6 +2935,7 @@ bool hdmitx_edid_check_valid_mode(struct hdmitx_dev *hdev,
 	unsigned int calc_tmds_clk = 0;
 	int i = 0;
 	int svd_flag = 0;
+	unsigned int wire_vic;
 	/* Default max color depth is 24 bit */
 	enum hdmi_color_depth rx_y444_max_dc = COLORDEPTH_24B;
 	enum hdmi_color_depth rx_y420_max_dc = COLORDEPTH_24B;
@@ -2992,9 +2972,17 @@ bool hdmitx_edid_check_valid_mode(struct hdmitx_dev *hdev,
 			return 0;
 	}
 
-	/* target mode is not contained at RX SVD */
+	/* Distinguish regular CTA timings from 4:2:0-only SVDs. The timing
+	 * parser may use the base VIC even when the requested format is 4:2:0.
+	 */
+	wire_vic = para->vic;
+	if (wire_vic < HDMITX_VESA_OFFSET) {
+		wire_vic &= 0xff;
+		if (para->cs == COLORSPACE_YUV420)
+			wire_vic += HDMITX_VIC420_OFFSET;
+	}
 	for (i = 0; (i < prxcap->VIC_count) && (i < VIC_MAX_NUM); i++) {
-		if ((para->vic & 0xff) == (prxcap->VIC[i] & 0xff))
+		if (wire_vic == prxcap->VIC[i])
 			svd_flag = 1;
 	}
 	if (para->vic >= HDMITX_VESA_OFFSET) {
@@ -3091,8 +3079,6 @@ bool hdmitx_edid_check_valid_mode(struct hdmitx_dev *hdev,
 		return valid;
 	}
 	if (para->cs == COLORSPACE_YUV420) {
-		if (!is_rx_support_y420(hdev))
-			return 0;
 		if (prxcap->dc_30bit_420)
 			rx_y420_max_dc = COLORDEPTH_30B;
 		if (prxcap->dc_36bit_420)

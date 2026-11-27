@@ -920,6 +920,8 @@ static int set_disp_mode_auto(void)
 		hdev->backup_frac_rate_policy = hdev->frac_rate_policy;
 		hdev->backup_phy_idx = hdev->phy_idx;
 		backup_dv_transport = dv_transport;
+		if (is_dolby_vision_on())
+			dolby_vision_set_toggle_flag(2);
 	}
 	return ret;
 }
@@ -958,20 +960,41 @@ static ssize_t show_attr(struct device *dev,
 ssize_t store_attr(struct device *dev,
 	struct device_attribute *attr, const char *buf, size_t count)
 {
-	strncpy(hdmitx_device.fmt_attr, buf, sizeof(hdmitx_device.fmt_attr));
-	hdmitx_device.fmt_attr[15] = '\0';
-	if (!memcmp(hdmitx_device.fmt_attr, "rgb", 3))
-		hdmitx_device.para->cs = COLORSPACE_RGB444;
-	else if (!memcmp(hdmitx_device.fmt_attr, "422", 3))
-		hdmitx_device.para->cs = COLORSPACE_YUV422;
-	else if (!memcmp(hdmitx_device.fmt_attr, "420", 3))
-		hdmitx_device.para->cs = COLORSPACE_YUV420;
-	else
-		hdmitx_device.para->cs = COLORSPACE_YUV444;
+	char tmp[sizeof(hdmitx_device.fmt_attr)];
+	char *p;
+	bool trigger_now = false;
 
-	if (strstr(hdmitx_device.fmt_attr,"now")){
-		set_disp_mode_auto();
-		memcpy(strstr(hdmitx_device.fmt_attr,"now"), " ", 3);
+	memset(tmp, 0, sizeof(tmp));
+	strncpy(tmp, buf, sizeof(tmp) - 1);
+	p = strstr(tmp, "now");
+	if (p) {
+		trigger_now = true;
+		/* Standalone "now" re-applies the active fmt_attr without clobbering it. */
+		if (p == tmp &&
+		    (p[3] == '\0' || p[3] == '\n' || p[3] == '\r' || p[3] == ' ')) {
+			int ret = set_disp_mode_auto();
+			return (ret < 0) ? ret : count;
+		}
+		/* Combined write such as "422,10bitnow": strip "now" before mode set. */
+		memmove(p, p + 3, strlen(p + 3) + 1);
+	}
+
+	memcpy(hdmitx_device.fmt_attr, tmp, sizeof(hdmitx_device.fmt_attr));
+	if (hdmitx_device.para) {
+		if (!memcmp(hdmitx_device.fmt_attr, "rgb", 3))
+			hdmitx_device.para->cs = COLORSPACE_RGB444;
+		else if (!memcmp(hdmitx_device.fmt_attr, "422", 3))
+			hdmitx_device.para->cs = COLORSPACE_YUV422;
+		else if (!memcmp(hdmitx_device.fmt_attr, "420", 3))
+			hdmitx_device.para->cs = COLORSPACE_YUV420;
+		else
+			hdmitx_device.para->cs = COLORSPACE_YUV444;
+	}
+
+	if (trigger_now) {
+		int ret = set_disp_mode_auto();
+		if (ret < 0)
+			return ret;
 	}
 
 	return count;
@@ -1914,9 +1937,12 @@ static void hdmitx_set_drm_pkt(struct master_display_info_s *data)
 	static unsigned char DRM_DB[26] = {0x0};
 	unsigned long flags = 0;
 	static unsigned char clear_hdr10plus_flag = 0;
+	bool was_wcg_sdr, wcg_sdr;
 
 	hdmi_debug();
 	spin_lock_irqsave(&hdev->edid_spinlock, flags);
+	was_wcg_sdr = hdev->hdr_transfer_feature == T_BT709 &&
+		      hdev->hdr_color_feature == C_BT2020;
 	if (data)
 		memcpy(&drm_config_data, data,
 		       sizeof(struct master_display_info_s));
@@ -2021,6 +2047,8 @@ static void hdmitx_set_drm_pkt(struct master_display_info_s *data)
 	}
 	cuva_emp_hdr_owner = false;
 	cuva_sdr_handoff_done = false;
+	wcg_sdr = data && hdev->hdr_transfer_feature == T_BT709 &&
+			  hdev->hdr_color_feature == C_BT2020;
 	if (!data || !hdev->rxcap.hdr_info2.hdr_support) {
 		hdmitx_cuva_emp_stop_locked(hdev);
 		hdmitx_hdr_to_sdr_cancel();
@@ -2030,8 +2058,9 @@ static void hdmitx_set_drm_pkt(struct master_display_info_s *data)
 		clear_hdr10plus_flag = 1;
 		hdev->colormetry = 0;
 		hdmitx_device.hwop.setpacket(HDMI_PACKET_DRM, NULL, NULL);
+		/* SDR colourimetry is carried in AVI, independently of HDR DRM. */
 		hdmitx_device.hwop.cntlconfig(&hdmitx_device,
-			CONF_AVI_BT2020, hdev->colormetry);
+			CONF_AVI_BT2020, wcg_sdr ? SET_AVI_BT2020 : CLR_AVI_BT2020);
 		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 		return;
 	}
@@ -2046,6 +2075,15 @@ static void hdmitx_set_drm_pkt(struct master_display_info_s *data)
 			DRM_DB[0] = 0;
 			clear_hdr10plus_flag = 0;
 			hdmitx_hdr_to_sdr_arm(hdev);
+		} else if (was_wcg_sdr) {
+			/* Both packets already describe SDR (or DRM was disabled).
+			 * Retire the optional zero DRM and restore normal AVI now. */
+			hdev->hwop.setpacket(HDMI_PACKET_DRM, NULL, NULL);
+			hdev->hwop.cntlconfig(hdev, CONF_AVI_BT2020, CLR_AVI_BT2020);
+			hdev->hdmi_current_hdr_mode = 0;
+			if (hdev->hdmi_current_hdr_mode != hdev->hdmi_last_hdr_mode &&
+			    !work_busy(&hdev->work_hdr))
+				schedule_work(&hdev->work_hdr);
 		}
 		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 		return;
@@ -2083,26 +2121,33 @@ static void hdmitx_set_drm_pkt(struct master_display_info_s *data)
 	DRM_DB[25] = GET_HIGH8BIT(data->max_frame_average);
 
 	/* bt2020 + gamma transfer */
-	if (hdev->hdr_transfer_feature == T_BT709 &&
-		hdev->hdr_color_feature == C_BT2020) {
+	if (wcg_sdr) {
+		clear_hdr10plus_flag = 0;
 		if (hdev->sdr_hdr_feature == 0) {
+			DRM_DB[0] = 0;
+			hdev->hdmi_current_hdr_mode = 0;
 			hdmitx_device.hwop.setpacket(HDMI_PACKET_DRM,
 				NULL, NULL);
 			hdmitx_device.hwop.cntlconfig(&hdmitx_device,
 				CONF_AVI_BT2020, SET_AVI_BT2020);
 		} else if (hdev->sdr_hdr_feature == 1) {
 			memset(DRM_DB, 0, sizeof(DRM_DB));
+			hdev->hdmi_current_hdr_mode = 0;
 			hdev->hwop.setpacket(HDMI_PACKET_DRM,
 				DRM_DB, DRM_HB);
 			hdev->hwop.cntlconfig(&hdmitx_device,
 				CONF_AVI_BT2020, SET_AVI_BT2020);
 		} else {
 			DRM_DB[0] = 0x02; /* SMPTE ST 2084 */
+			hdev->hdmi_current_hdr_mode = 1;
 			hdmitx_device.hwop.setpacket(HDMI_PACKET_DRM,
 				DRM_DB, DRM_HB);
 			hdmitx_device.hwop.cntlconfig(&hdmitx_device,
 				CONF_AVI_BT2020, SET_AVI_BT2020);
 		}
+		if (hdev->hdmi_current_hdr_mode != hdev->hdmi_last_hdr_mode &&
+		    !work_busy(&hdev->work_hdr))
+			schedule_work(&hdev->work_hdr);
 		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 		return;
 	}
@@ -3026,6 +3071,9 @@ static ssize_t show_config(struct device *dev,
 
 		pos += snprintf(buf+pos, PAGE_SIZE, "VIC: %d %s\n",
 				hdmitx_device.cur_VIC, para->name);
+		if (pos < PAGE_SIZE)
+			pos += snprintf(buf + pos, PAGE_SIZE - pos, "Frac rate policy: %d\n",
+					hdev->backup_frac_rate_policy);
 		pos += snprintf(buf + pos, PAGE_SIZE, "Colour depth: %d-bit\nColourspace: %s\nColour range: %s\nEOTF: %s\nYCC colour range: %s\n",
 				colour_depths[cd],
 				pix_fmt[cs],
