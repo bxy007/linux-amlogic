@@ -22,6 +22,7 @@
 #include <linux/kthread.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
+#include <linux/jiffies.h>
 #include <linux/fs.h>
 #include <linux/slab.h>
 #include <linux/dma-mapping.h>
@@ -85,6 +86,16 @@ static int set_disp_mode_auto(void);
 static void hdmitx_get_edid(struct hdmitx_dev *hdev);
 static void hdmitx_set_drm_pkt(struct master_display_info_s *data);
 static void hdmitx_hdr_to_sdr_flush(void);
+enum hdr_sdr_pause_reason {
+	HDR_SDR_EARLY_SUSPEND = BIT(0),
+	HDR_SDR_SYSTEM_SUSPEND = BIT(1),
+	HDR_SDR_SHUTDOWN = BIT(2),
+	HDR_SDR_INIT = BIT(3),
+};
+static void hdmitx_hdr_sdr_pause(struct hdmitx_dev *hdev,
+		enum hdr_sdr_pause_reason reason);
+static void __maybe_unused hdmitx_hdr_sdr_resume(struct hdmitx_dev *hdev,
+		enum hdr_sdr_pause_reason reason);
 void hdmitx_set_vsif_pkt(enum eotf_type type, enum mode_type
 	tunnel_mode, struct dv_vsif_para *data, bool switch_to_sdr);
 static void hdmitx_set_hdr10plus_pkt(unsigned int flag,
@@ -257,6 +268,7 @@ static void hdmitx_early_suspend(struct early_suspend *h)
 
 	phdmi->ready = 0;
 	phdmi->hpd_lock = 1;
+	hdmitx_hdr_sdr_pause(hdev, HDR_SDR_EARLY_SUSPEND);
 	hdev->hwop.cntlmisc(hdev, MISC_SUSFLAG, 1);
 	usleep_range(10000, 10010);
 	phdmi->hwop.cntlmisc(phdmi, MISC_AVMUTE_OP, SET_AVMUTE);
@@ -374,6 +386,7 @@ static void hdmitx_late_resume(struct early_suspend *h)
 	phdmi->hwop.cntl((struct hdmitx_dev *)h->param,
 		HDMITX_EARLY_SUSPEND_RESUME_CNTL, HDMITX_LATE_RESUME);
 	phdmi->hwop.cntlmisc(phdmi, MISC_SUSFLAG, 0);
+	hdmitx_hdr_sdr_resume(phdmi, HDR_SDR_EARLY_SUSPEND);
 	pr_info(SYS "HDMITX: Late Resume\n");
 }
 
@@ -386,6 +399,7 @@ static int hdmitx_reboot_notifier(struct notifier_block *nb,
 		hdev->debug_param.avmute_frame * hdmitx_get_frame_duration();
 
 	hdev->ready = 0;
+	hdmitx_hdr_sdr_pause(hdev, HDR_SDR_SHUTDOWN);
 	hdev->hwop.cntlmisc(hdev, MISC_AVMUTE_OP, SET_AVMUTE);
 	if (hdev->debug_param.avmute_frame > 0)
 		msleep(mute_us / 1000);
@@ -1603,21 +1617,17 @@ EXPORT_SYMBOL(hdmitx_video_mute_op);
  *  1: SDR to HDR
  *  0: HDR to SDR
  */
-static void hdmitx_sdr_hdr_uevent(struct hdmitx_dev *hdev)
+static void hdmitx_sdr_hdr_uevent(bool was_hdr, bool hdr)
 {
-	if ((hdev->hdmi_last_hdr_mode == 0) &&
-		(hdev->hdmi_current_hdr_mode != 0)) {
+	if (!was_hdr && hdr) {
 		/* SDR -> HDR*/
 		extcon_set_state_sync(hdmitx_extcon_hdr, EXTCON_DISP_HDMI, 1);
 		hdmitx_set_uevent(HDMITX_HDR_EVENT, 1);
-	} else if ((hdev->hdmi_last_hdr_mode != 0) &&
-			(hdev->hdmi_current_hdr_mode == 0)) {
+	} else if (was_hdr && !hdr) {
 		/* HDR -> SDR*/
 		extcon_set_state_sync(hdmitx_extcon_hdr, EXTCON_DISP_HDMI, 0);
 		hdmitx_set_uevent(HDMITX_HDR_EVENT, 0);
 	}
-	/* NOTE: for HDR <-> HLG, also need update last mode */
-	hdev->hdmi_last_hdr_mode = hdev->hdmi_current_hdr_mode;
 }
 
 /* frame duration(us) for one frame */
@@ -1640,40 +1650,142 @@ MODULE_PARM_DESC(hdr_sdr_debounce_ms,
 	"\n hold HDR->SDR wire signalling this many ms, 0 = signal immediately\n");
 
 static struct delayed_work hdr_sdr_dwork;
-static int hdr_sdr_pending;
+static struct delayed_work hdr_sdr_retire_work;
+static bool hdr_sdr_pending;
+static unsigned long hdr_sdr_deadline;
 static unsigned int hdr_sdr_seq;
+static unsigned int hdr_sdr_paused;
+static bool hdr_mute_pending;
+static unsigned char hdmitx_drm_db[26];
+static bool clear_hdr10plus_flag;
+
+struct hdr_sdr_retirement {
+	bool active;
+	unsigned int seq;
+	unsigned long deadline;
+};
+
+static struct hdr_sdr_retirement hdr_sdr_zero_drm;
+static struct hdr_sdr_retirement hdr_sdr_zero_vsif;
+
+static bool hdmitx_hdr_sdr_target(const struct hdmitx_dev *hdev)
+{
+	return hdev->hdr_transfer_feature == T_BT709 &&
+	       hdev->hdr_color_feature == C_BT709;
+}
+
+static unsigned int hdmitx_vendor_oui(void)
+{
+	return hdmitx_rd_reg(HDMITX_DWC_FC_VSDIEEEID0) |
+	       (hdmitx_rd_reg(HDMITX_DWC_FC_VSDIEEEID1) << 8) |
+	       (hdmitx_rd_reg(HDMITX_DWC_FC_VSDIEEEID2) << 16);
+}
+
+static bool hdmitx_cuva_has_live_owner(void)
+{
+	return cuva_emp_hdr_owner ||
+	       (hdmitx_vendor_oui() == CUVA_IEEEOUI &&
+		hdmitx_get_bit(HDMITX_DWC_FC_DATAUTO0, 3) &&
+		hdmitx_get_bit(HDMITX_DWC_FC_PACKET_TX_EN, 4));
+}
+
+static bool hdmitx_hdr_sdr_has_live_owner(void)
+{
+	return hdmitx_hdr10p_en() || hdmitx_dv_en() || hdmitx_cuva_has_live_owner();
+}
+
+/* The deferred packet writers and their ownership state share edid_spinlock. */
+static void hdmitx_hdr_sdr_schedule_retire(void)
+{
+	unsigned long deadline, now = jiffies;
+
+	if (hdr_sdr_paused || (!hdr_sdr_zero_drm.active &&
+			       !hdr_sdr_zero_vsif.active))
+		return;
+
+	deadline = hdr_sdr_zero_drm.active ? hdr_sdr_zero_drm.deadline :
+					    hdr_sdr_zero_vsif.deadline;
+	if (hdr_sdr_zero_vsif.active &&
+	    time_before(hdr_sdr_zero_vsif.deadline, deadline))
+		deadline = hdr_sdr_zero_vsif.deadline;
+	mod_delayed_work(system_wq, &hdr_sdr_retire_work,
+			 time_before(now, deadline) ? deadline - now : 0);
+}
+
+static void hdmitx_hdr_sdr_hold_zero(struct hdr_sdr_retirement *packet)
+{
+	if (hdr_sdr_paused || (packet->active && packet->seq == hdr_sdr_seq))
+		return;
+	packet->active = true;
+	packet->seq = hdr_sdr_seq;
+	packet->deadline = jiffies + msecs_to_jiffies(1500);
+	hdmitx_hdr_sdr_schedule_retire();
+}
+
+static void hdmitx_hdr_sdr_clear_zero_vsif(struct hdmitx_dev *hdev)
+{
+	hdr_sdr_zero_vsif.active = false;
+	if (hdr_status_pos != 4)
+		return;
+	if (!hdmitx_vendor_oui() &&
+	    hdmitx_rd_reg(HDMITX_DWC_FC_VSDSIZE) == 0x1b)
+		hdev->hwop.setpacket(HDMI_PACKET_VEND, NULL, NULL);
+	hdr_status_pos = 0;
+}
 
 static void hdmitx_hdr_to_sdr_commit(struct hdmitx_dev *hdev)
 {
-	/* Commit dynamic-packet cleanup with the debounced SDR transition. */
+	unsigned char hb[3] = {0x87, 0x01, 26};
+
 	hdmitx_cuva_emp_stop_locked(hdev);
 	hdr_sdr_pending = 0;
+	cancel_delayed_work(&hdr_sdr_dwork);
+	memset(hdmitx_drm_db, 0, sizeof(hdmitx_drm_db));
+	clear_hdr10plus_flag = false;
+	hdev->hwop.setpacket(HDMI_PACKET_DRM, hdmitx_drm_db, hb);
 	hdev->colormetry = 0;
 	hdev->hwop.cntlconfig(hdev, CONF_AVI_BT2020, CLR_AVI_BT2020);
-	schedule_work(&hdev->work_hdr);
+	hdmitx_hdr_sdr_hold_zero(&hdr_sdr_zero_drm);
+}
+
+static void hdmitx_hdr_to_sdr_finish(struct hdmitx_dev *hdev, bool flush)
+{
+	unsigned long now = jiffies;
+
+	if (!hdr_sdr_pending || hdr_sdr_paused || !hdmitx_hdr_sdr_target(hdev))
+		return;
+	if (!flush && time_before(now, hdr_sdr_deadline)) {
+		/* A canceled callback may have entered before this transition armed. */
+		mod_delayed_work(system_wq, &hdr_sdr_dwork, hdr_sdr_deadline - now);
+		return;
+	}
+	/* An HDR10+ disable or the final SDR VSIF may still be in flight. */
+	if (!hdmitx_hdr_sdr_has_live_owner())
+		hdmitx_hdr_to_sdr_commit(hdev);
 }
 
 static void hdmitx_hdr_to_sdr_arm(struct hdmitx_dev *hdev)
 {
-	if (!hdr_sdr_debounce_ms) {
-		hdmitx_hdr_to_sdr_commit(hdev);
-		return;
-	}
-	if (hdr_sdr_pending)
+	if (hdr_sdr_paused || hdr_sdr_pending)
 		return;
 	hdr_sdr_pending = 1;
-	schedule_delayed_work(&hdr_sdr_dwork,
-			      msecs_to_jiffies(hdr_sdr_debounce_ms));
+	hdr_sdr_deadline = jiffies +
+		msecs_to_jiffies(READ_ONCE(hdr_sdr_debounce_ms));
+	hdmitx_hdr_to_sdr_finish(hdev, false);
 }
 
 static void hdmitx_hdr_to_sdr_cancel(void)
 {
 	hdr_sdr_seq++;
-	if (!hdr_sdr_pending)
-		return;
-	hdr_sdr_pending = 0;
-	cancel_delayed_work(&hdr_sdr_dwork);
-	pr_info("hdmitx_hdr_to_sdr_cancel: seq=%u\n", hdr_sdr_seq);
+	if (hdr_sdr_pending) {
+		hdr_sdr_pending = 0;
+		cancel_delayed_work(&hdr_sdr_dwork);
+	}
+	if (hdr_sdr_zero_drm.active || hdr_sdr_zero_vsif.active) {
+		hdr_sdr_zero_drm.active = false;
+		hdr_sdr_zero_vsif.active = false;
+		cancel_delayed_work(&hdr_sdr_retire_work);
+	}
 }
 
 /* A reset withdraws metadata, without selecting a desktop output format.
@@ -1691,89 +1803,136 @@ static bool hdmitx_cuva_release_metadata(struct hdmitx_dev *hdev,
 
 /* Caller holds edid_spinlock. Keep an explicit SDR declaration on the wire
  * when releasing native Vivid, rather than disabling DRM and enabling it
- * again after the normal debounce interval. The existing HDR worker retires
- * the zero DRM packet and protects a newer HDR output with hdr_sdr_seq.
+ * again after the normal debounce interval.
  */
 static bool hdmitx_cuva_sdr_handoff(struct hdmitx_dev *hdev,
 				  struct master_display_info_s *data)
 {
-	unsigned char hb[3] = {0x87, 0x01, 26};
-	unsigned char db[26] = {0};
-
 	if (!data || (!cuva_emp_hdr_owner && !cuva_sdr_handoff_done) ||
 	    !hdev->rxcap.hdr_info2.hdr_support)
 		return false;
 	if (((data->features >> 8) & 0xff) != T_BT709 ||
 	    ((data->features >> 16) & 0xff) != C_BT709)
 		return false;
+	if (hdr_sdr_paused) {
+		hdmitx_cuva_emp_stop_locked(hdev);
+		return false;
+	}
 	/* Repeated GUI resets/SDR callbacks must not reopen the packet gap. */
 	if (cuva_sdr_handoff_done)
 		return true;
 
 	cuva_emp_hdr_owner = false;
 	cuva_sdr_handoff_done = true;
-	hdmitx_cuva_emp_stop_locked(hdev);
 	hdmitx_hdr_to_sdr_cancel();
 	hdev->hdr_transfer_feature = T_BT709;
 	hdev->hdr_color_feature = C_BT709;
-	hdev->colormetry = 0;
-	hdev->hwop.setpacket(HDMI_PACKET_DRM, db, hb);
-	hdev->hwop.cntlconfig(hdev, CONF_AVI_BT2020, CLR_AVI_BT2020);
-	schedule_work(&hdev->work_hdr);
+	hdmitx_hdr_to_sdr_commit(hdev);
 	return true;
 }
 
 static void hdr_sdr_dwork_func(struct work_struct *work)
 {
 	struct hdmitx_dev *hdev = &hdmitx_device;
-	unsigned long flags = 0;
+	unsigned long flags;
 
 	spin_lock_irqsave(&hdev->edid_spinlock, flags);
-	if (!hdr_sdr_pending) {
-		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
-		return;
-	}
-	if (hdev->hdr_transfer_feature != T_BT709 ||
-	    hdev->hdr_color_feature != C_BT709) {
-		pr_info("hdr_sdr_dwork_func: skip, tf=%d, cf=%d\n",
-			hdev->hdr_transfer_feature,
-			hdev->hdr_color_feature);
-		hdr_sdr_pending = 0;
-		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
-		return;
-	}
-	pr_info("hdr_sdr_dwork_func: commit, tf=%d, cf=%d, seq=%u\n",
-		hdev->hdr_transfer_feature,
-		hdev->hdr_color_feature, hdr_sdr_seq);
-	hdmitx_hdr_to_sdr_commit(hdev);
+	hdmitx_hdr_to_sdr_finish(hdev, false);
 	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 }
 
 static void hdmitx_hdr_to_sdr_flush(void)
 {
 	struct hdmitx_dev *hdev = &hdmitx_device;
-	unsigned long flags = 0;
+	unsigned long flags;
 
-	if (!hdr_sdr_pending)
-		return;
 	spin_lock_irqsave(&hdev->edid_spinlock, flags);
-	if (!hdr_sdr_pending) {
-		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+	hdmitx_hdr_to_sdr_finish(hdev, true);
+	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+}
+
+static bool hdmitx_hdr_sdr_retire_due(struct hdr_sdr_retirement *packet,
+				      unsigned long now, bool force)
+{
+	if (!packet->active || (!force && time_before(now, packet->deadline)))
+		return false;
+	packet->active = false;
+	return packet->seq == hdr_sdr_seq;
+}
+
+static void hdmitx_hdr_sdr_retire_packets(struct hdmitx_dev *hdev, bool force)
+{
+	unsigned long now = jiffies;
+	enum hdmi_tf_type hdr_type;
+	bool can_retire;
+
+	if (!hdr_sdr_zero_drm.active && !hdr_sdr_zero_vsif.active)
 		return;
+	can_retire = hdmitx_hdr_sdr_target(hdev) && !hdmitx_hdr_sdr_has_live_owner();
+
+	if (hdmitx_hdr_sdr_retire_due(&hdr_sdr_zero_vsif, now, force) &&
+	    can_retire)
+		hdmitx_hdr_sdr_clear_zero_vsif(hdev);
+	if (!hdmitx_hdr_sdr_retire_due(&hdr_sdr_zero_drm, now, force) || !can_retire)
+		return;
+	hdr_type = hdmitx_get_cur_hdr_st();
+	if (hdr_type == HDMI_HDR_SDR)
+		hdev->hwop.setpacket(HDMI_PACKET_DRM, NULL, NULL);
+	else if (hdr_type != HDMI_NONE)
+		return;
+	hdev->hdmi_current_hdr_mode = 0;
+	if (!force)
+		schedule_work(&hdev->work_hdr);
+}
+
+static void hdr_sdr_retire_work_func(struct work_struct *work)
+{
+	struct hdmitx_dev *hdev = &hdmitx_device;
+	unsigned long flags;
+
+	spin_lock_irqsave(&hdev->edid_spinlock, flags);
+	if (!hdr_sdr_paused) {
+		hdmitx_hdr_sdr_retire_packets(hdev, false);
+		hdmitx_hdr_sdr_schedule_retire();
 	}
-	cancel_delayed_work(&hdr_sdr_dwork);
-	if (hdev->hdr_transfer_feature == T_BT709 &&
-	    hdev->hdr_color_feature == C_BT709) {
-		pr_info("hdmitx_hdr_to_sdr_flush: commit, tf=%d, cf=%d\n",
-			hdev->hdr_transfer_feature,
-			hdev->hdr_color_feature);
-		hdmitx_hdr_to_sdr_commit(hdev);
-	} else {
-		pr_info("hdmitx_hdr_to_sdr_flush: drop, tf=%d, cf=%d\n",
-			hdev->hdr_transfer_feature,
-			hdev->hdr_color_feature);
-		hdr_sdr_pending = 0;
-	}
+	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+}
+
+static void hdmitx_hdr_unmute_locked(void)
+{
+	if (!hdr_mute_pending)
+		return;
+	hdmitx_video_mute_op(1);
+	hdmitx_audio_mute_op(1);
+	hdr_mute_pending = false;
+}
+
+static void hdmitx_hdr_sdr_pause(struct hdmitx_dev *hdev,
+		enum hdr_sdr_pause_reason reason)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&hdev->edid_spinlock, flags);
+	if (!hdr_sdr_paused)
+		hdmitx_hdr_sdr_retire_packets(hdev, true);
+	hdr_sdr_paused |= reason;
+	hdmitx_hdr_to_sdr_cancel();
+	hdmitx_hdr_unmute_locked();
+	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+	cancel_delayed_work_sync(&hdr_sdr_dwork);
+	cancel_delayed_work_sync(&hdr_sdr_retire_work);
+	cancel_work_sync(&hdev->work_hdr);
+}
+
+static void __maybe_unused hdmitx_hdr_sdr_resume(struct hdmitx_dev *hdev,
+		enum hdr_sdr_pause_reason reason)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&hdev->edid_spinlock, flags);
+	hdr_sdr_paused &= ~reason;
+	if (!hdr_sdr_paused && hdev->hdmi_current_hdr_mode != hdev->hdmi_last_hdr_mode)
+		schedule_work(&hdev->work_hdr);
 	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 }
 
@@ -1781,50 +1940,34 @@ static void hdr_work_func(struct work_struct *work)
 {
 	struct hdmitx_dev *hdev =
 		container_of(work, struct hdmitx_dev, work_hdr);
-	unsigned int mute_us;
-	unsigned int seq = hdr_sdr_seq;
+	unsigned long flags;
+	unsigned int mute_frame = READ_ONCE(hdr_mute_frame);
+	bool unmute, was_hdr, hdr;
 
-	if (hdev->hdr_transfer_feature == T_BT709 &&
-		hdev->hdr_color_feature == C_BT709) {
-		unsigned char DRM_HB[3] = {0x87, 0x1, 26};
-		unsigned char DRM_DB[26] = {0x0};
-
-		pr_info("hdr_work_func: send zero DRM\n");
-		hdev->hwop.setpacket(HDMI_PACKET_DRM, DRM_DB, DRM_HB);
-
-		msleep(1500);/*delay 1.5s*/
-		/* disable DRM packets completely ONLY if hdr transfer
-		 * feature and color feature still demand SDR.
-		 */
-		if (hdr_status_pos == 4) {
-			/* zero hdr10+ VSIF being sent - disable it */
-			pr_info("hdr_work_func: disable hdr10+ vsif\n");
-			hdev->hwop.setpacket(HDMI_PACKET_VEND, NULL, NULL);
-			hdr_status_pos = 0;
-		}
-		if (hdev->hdr_transfer_feature == T_BT709 &&
-		    hdev->hdr_color_feature == C_BT709 &&
-		    (!hdr_sdr_debounce_ms || seq == hdr_sdr_seq)) {
-			pr_info("hdr_work_func: disable DRM\n");
-			hdev->hwop.setpacket(HDMI_PACKET_DRM, NULL, NULL);
-			hdev->hdmi_current_hdr_mode = 0;
-			hdmitx_sdr_hdr_uevent(hdev);
-		} else {
-			pr_info("hdr_work_func: tf=%d, cf=%d, seq=%u/%u\n",
-				hdev->hdr_transfer_feature,
-				hdev->hdr_color_feature, seq, hdr_sdr_seq);
-		}
-	} else {
-		if (hdr_mute_frame) {
-			pr_info("vid mute %d frames before play hdr/hlg video\n",
-				hdr_mute_frame);
-			mute_us = hdr_mute_frame * hdmitx_get_frame_duration();
-			usleep_range(mute_us, mute_us + 10);
-			hdmitx_video_mute_op(1);
-			hdmitx_audio_mute_op(1);
-		}
-		hdmitx_sdr_hdr_uevent(hdev);
+	spin_lock_irqsave(&hdev->edid_spinlock, flags);
+	if (hdr_sdr_paused) {
+		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+		return;
 	}
+	unmute = hdr_mute_pending;
+	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+	if (unmute && mute_frame) {
+		unsigned int mute_us = mute_frame * hdmitx_get_frame_duration();
+
+		usleep_range(mute_us, mute_us + 10);
+	}
+	spin_lock_irqsave(&hdev->edid_spinlock, flags);
+	if (unmute)
+		hdmitx_hdr_unmute_locked();
+	if (hdr_sdr_paused) {
+		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+		return;
+	}
+	was_hdr = hdev->hdmi_last_hdr_mode != 0;
+	hdr = hdev->hdmi_current_hdr_mode != 0;
+	hdev->hdmi_last_hdr_mode = hdev->hdmi_current_hdr_mode;
+	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+	hdmitx_sdr_hdr_uevent(was_hdr, hdr);
 }
 
 #define hdmi_debug() \
@@ -1934,9 +2077,9 @@ static void hdmitx_set_drm_pkt(struct master_display_info_s *data)
 	struct hdmitx_dev *hdev = &hdmitx_device;
 	struct hdr_info *hdr_info = &hdev->rxcap.hdr_info;
 	unsigned char DRM_HB[3] = {0x87, 0x1, 26};
-	static unsigned char DRM_DB[26] = {0x0};
+	unsigned char * const DRM_DB = hdmitx_drm_db;
 	unsigned long flags = 0;
-	static unsigned char clear_hdr10plus_flag = 0;
+	enum hdmi_tf_type hdr_type;
 	bool was_wcg_sdr, wcg_sdr;
 
 	hdmi_debug();
@@ -1980,12 +2123,6 @@ static void hdmitx_set_drm_pkt(struct master_display_info_s *data)
 	}
 
 	init_drm_db0(hdev, &DRM_DB[0]);
-	if (hdr_status_pos == 4) {
-		/* zero hdr10+ VSIF being sent - disable it */
-		pr_info("hdmitx_set_drm_pkt: disable hdr10+ zero vsif\n");
-		hdev->hwop.setpacket(HDMI_PACKET_VEND, NULL, NULL);
-		hdr_status_pos = 0;
-	}
 
 	/*
 	 *hdr_color_feature: bit 23-16: color_primaries
@@ -2015,7 +2152,11 @@ static void hdmitx_set_drm_pkt(struct master_display_info_s *data)
 		pr_info("hdmitx_set_drm_pkt: disable drm pkt\n");
 	}
 
-	hdr_status_pos = 1;
+	/* Repeated BT.709 callbacks leave the owned zero HDR10+ VSIF on the wire. */
+	if (!data || !hdev->rxcap.hdr_info2.hdr_support || !hdmitx_hdr_sdr_target(hdev))
+		hdmitx_hdr_sdr_clear_zero_vsif(hdev);
+	if (hdr_status_pos != 4)
+		hdr_status_pos = 1;
 	/* if VSIF/DV or VSIF/HDR10P packet is enabled, disable it */
 	if (hdmitx_dv_en()) {
 		update_current_para(hdev);
@@ -2040,8 +2181,6 @@ static void hdmitx_set_drm_pkt(struct master_display_info_s *data)
 		return;
 	}
 	if (hdmitx_cuva_sdr_handoff(hdev, data)) {
-		memset(DRM_DB, 0, sizeof(DRM_DB));
-		clear_hdr10plus_flag = 0;
 		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 		return;
 	}
@@ -2055,7 +2194,7 @@ static void hdmitx_set_drm_pkt(struct master_display_info_s *data)
 		DRM_HB[1] = 0;
 		DRM_HB[2] = 0;
 		DRM_DB[0] = 0;
-		clear_hdr10plus_flag = 1;
+		clear_hdr10plus_flag = true;
 		hdev->colormetry = 0;
 		hdmitx_device.hwop.setpacket(HDMI_PACKET_DRM, NULL, NULL);
 		/* SDR colourimetry is carried in AVI, independently of HDR DRM. */
@@ -2066,23 +2205,23 @@ static void hdmitx_set_drm_pkt(struct master_display_info_s *data)
 	}
 
 	/*SDR*/
-	if (hdev->hdr_transfer_feature == T_BT709 &&
-		hdev->hdr_color_feature == C_BT709) {
+	if (hdmitx_hdr_sdr_target(hdev)) {
 		/* send zero drm only for HDR->SDR transition */
-		if ((DRM_DB[0] == 0x02) || (DRM_DB[0] == 0x03) || clear_hdr10plus_flag) {
+		hdr_type = hdmitx_get_cur_hdr_st();
+		if (!hdr_sdr_pending && !hdr_sdr_paused &&
+		    ((hdr_type != HDMI_NONE && hdr_type != HDMI_HDR_SDR) ||
+		     clear_hdr10plus_flag)) {
 			pr_info("hdmitx_set_drm_pkt: HDR->SDR, DRM_DB[0]=%d, debounce_ms=%u\n",
 				DRM_DB[0], hdr_sdr_debounce_ms);
-			DRM_DB[0] = 0;
-			clear_hdr10plus_flag = 0;
 			hdmitx_hdr_to_sdr_arm(hdev);
-		} else if (was_wcg_sdr) {
+		} else if (was_wcg_sdr && !hdr_sdr_pending) {
 			/* Both packets already describe SDR (or DRM was disabled).
 			 * Retire the optional zero DRM and restore normal AVI now. */
 			hdev->hwop.setpacket(HDMI_PACKET_DRM, NULL, NULL);
 			hdev->hwop.cntlconfig(hdev, CONF_AVI_BT2020, CLR_AVI_BT2020);
 			hdev->hdmi_current_hdr_mode = 0;
-			if (hdev->hdmi_current_hdr_mode != hdev->hdmi_last_hdr_mode &&
-			    !work_busy(&hdev->work_hdr))
+			if (!hdr_sdr_paused &&
+			    hdev->hdmi_current_hdr_mode != hdev->hdmi_last_hdr_mode)
 				schedule_work(&hdev->work_hdr);
 		}
 		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
@@ -2122,7 +2261,7 @@ static void hdmitx_set_drm_pkt(struct master_display_info_s *data)
 
 	/* bt2020 + gamma transfer */
 	if (wcg_sdr) {
-		clear_hdr10plus_flag = 0;
+		clear_hdr10plus_flag = false;
 		if (hdev->sdr_hdr_feature == 0) {
 			DRM_DB[0] = 0;
 			hdev->hdmi_current_hdr_mode = 0;
@@ -2131,7 +2270,7 @@ static void hdmitx_set_drm_pkt(struct master_display_info_s *data)
 			hdmitx_device.hwop.cntlconfig(&hdmitx_device,
 				CONF_AVI_BT2020, SET_AVI_BT2020);
 		} else if (hdev->sdr_hdr_feature == 1) {
-			memset(DRM_DB, 0, sizeof(DRM_DB));
+			memset(DRM_DB, 0, sizeof(hdmitx_drm_db));
 			hdev->hdmi_current_hdr_mode = 0;
 			hdev->hwop.setpacket(HDMI_PACKET_DRM,
 				DRM_DB, DRM_HB);
@@ -2145,8 +2284,8 @@ static void hdmitx_set_drm_pkt(struct master_display_info_s *data)
 			hdmitx_device.hwop.cntlconfig(&hdmitx_device,
 				CONF_AVI_BT2020, SET_AVI_BT2020);
 		}
-		if (hdev->hdmi_current_hdr_mode != hdev->hdmi_last_hdr_mode &&
-		    !work_busy(&hdev->work_hdr))
+		if (!hdr_sdr_paused &&
+		    hdev->hdmi_current_hdr_mode != hdev->hdmi_last_hdr_mode)
 			schedule_work(&hdev->work_hdr);
 		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 		return;
@@ -2218,11 +2357,12 @@ static void hdmitx_set_drm_pkt(struct master_display_info_s *data)
 	}
 
 	/* if sdr/hdr mode change ,notify uevent to userspace*/
-	if (hdev->hdmi_current_hdr_mode != hdev->hdmi_last_hdr_mode &&
-	    !work_busy(&hdev->work_hdr)) {
-		if (hdr_mute_frame) {
+	if (!hdr_sdr_paused &&
+	    hdev->hdmi_current_hdr_mode != hdev->hdmi_last_hdr_mode) {
+		if (READ_ONCE(hdr_mute_frame) && !hdr_mute_pending) {
 			hdmitx_video_mute_op(0);
 			hdmitx_audio_mute_op(0);
+			hdr_mute_pending = true;
 		}
 		schedule_work(&hdev->work_hdr);
 	}
@@ -2352,13 +2492,15 @@ void hdmitx_set_vsif_pkt(enum eotf_type type,
 		pr_debug("hdmitx_set_vsif_pkt: type=%d, tunnel_mode=%d, signal_sdr=%d\n",
 			type, tunnel_mode, signal_sdr);
 	}
+	hdmitx_hdr_sdr_clear_zero_vsif(hdev);
 	hdr_status_pos = 2;
 
 	/* if DRM/HDR packet is enabled, disable it */
 	hdr_type = hdmitx_get_cur_hdr_st();
-	if (!signal_sdr)
+	if (!signal_sdr || type == EOTF_T_DOLBYVISION ||
+	    type == EOTF_T_LL_MODE || type == EOTF_T_DV_AHEAD)
 		hdmitx_hdr_to_sdr_cancel();
-	if (signal_sdr && (hdr_type != HDMI_NONE) && (hdr_type != HDMI_HDR_SDR)) {
+	else if (hdr_type != HDMI_NONE && hdr_type != HDMI_HDR_SDR) {
 		pr_info("hdmitx_set_vsif_pkt: HDR->SDR, hdr_type=%d, debounce_ms=%u\n",
 			hdr_type, hdr_sdr_debounce_ms);
 		hdev->hdr_transfer_feature = T_BT709;
@@ -2633,6 +2775,8 @@ void hdmitx_set_vsif_pkt(enum eotf_type type,
 			}
 		}
 	}
+	if (signal_sdr)
+		hdmitx_hdr_to_sdr_finish(hdev, false);
 	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 }
 
@@ -2650,13 +2794,7 @@ static void hdmitx_set_hdr10plus_pkt(unsigned int flag,
 	hdmi_debug();
 	if (hdev->bist_lock)
 		return;
-	if (flag && data) {
-		spin_lock_irqsave(&hdev->edid_spinlock, flags);
-		hdmitx_cuva_emp_stop_locked(hdev);
-		cuva_emp_hdr_owner = false;
-		cuva_sdr_handoff_done = false;
-		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
-	}
+	spin_lock_irqsave(&hdev->edid_spinlock, flags);
 	if (data)
 		memcpy(&hdr10p_config_data, data,
 		       sizeof(struct hdr10plus_para));
@@ -2673,14 +2811,18 @@ static void hdmitx_set_hdr10plus_pkt(unsigned int flag,
 		hsty_hdr10p_config_num = 8;
 
 	if (flag == HDR10_PLUS_ZERO_VSIF) {
+		if (hdr_sdr_paused || hdmitx_dv_en() || hdmitx_cuva_has_live_owner())
+			goto unlock;
 		/* needed during hdr10+ to sdr transition */
 		pr_info("hdmitx_set_hdr10plus_pkt: zero vsif\n");
 		hdev->hwop.setpacket(HDMI_PACKET_VEND, VEN_DB, VEN_HB);
-		hdev->hwop.cntlconfig(hdev, CONF_AVI_BT2020,
-			CLR_AVI_BT2020);
+		if (hdmitx_hdr_sdr_target(hdev) || !hdmitx_hdr_en())
+			hdev->hwop.cntlconfig(hdev, CONF_AVI_BT2020, CLR_AVI_BT2020);
 		hdev->hdr10plus_feature = 0;
 		hdr_status_pos = 4;
-		return;
+		hdmitx_hdr_sdr_hold_zero(&hdr_sdr_zero_vsif);
+		hdmitx_hdr_to_sdr_finish(hdev, false);
+		goto unlock;
 	}
 
 	if ((!data) || (!flag)) {
@@ -2689,9 +2831,17 @@ static void hdmitx_set_hdr10plus_pkt(unsigned int flag,
 		hdev->hwop.cntlconfig(hdev, CONF_AVI_BT2020,
 			CLR_AVI_BT2020);
 		hdev->hdr10plus_feature = 0;
-		return;
+		hdr_sdr_zero_vsif.active = false;
+		if (hdr_status_pos == 4)
+			hdr_status_pos = 0;
+		hdmitx_hdr_to_sdr_finish(hdev, false);
+		goto unlock;
 	}
 
+	hdmitx_hdr_to_sdr_cancel();
+	hdmitx_cuva_emp_stop_locked(hdev);
+	cuva_emp_hdr_owner = false;
+	cuva_sdr_handoff_done = false;
 	if (hdev->hdr10plus_feature != 1)
 		pr_info("hdmitx_set_hdr10plus_pkt: flag = %d\n", flag);
 	hdev->hdr10plus_feature = 1;
@@ -2733,6 +2883,8 @@ static void hdmitx_set_hdr10plus_pkt(unsigned int flag,
 	hdev->hwop.setpacket(HDMI_PACKET_VEND, VEN_DB, VEN_HB);
 	hdev->hwop.cntlconfig(hdev, CONF_AVI_BT2020,
 			SET_AVI_BT2020);
+unlock:
+	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 }
 
 static void hdmitx_set_cuva_hdr_vsif(struct cuva_hdr_vsif_para *data)
@@ -2745,9 +2897,15 @@ static void hdmitx_set_cuva_hdr_vsif(struct cuva_hdr_vsif_para *data)
 	spin_lock_irqsave(&hdev->edid_spinlock, flags);
 	if (!data) {
 		hdev->hwop.setpacket(HDMI_PACKET_VEND, NULL, NULL);
+		hdr_sdr_zero_vsif.active = false;
+		if (hdr_status_pos == 4)
+			hdr_status_pos = 0;
+		hdmitx_hdr_to_sdr_finish(hdev, false);
 		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 		return;
 	}
+	hdmitx_hdr_sdr_clear_zero_vsif(hdev);
+	hdmitx_hdr_to_sdr_cancel();
 	ven_db[0] = GET_OUI_BYTE0(CUVA_IEEEOUI);
 	ven_db[1] = GET_OUI_BYTE1(CUVA_IEEEOUI);
 	ven_db[2] = GET_OUI_BYTE2(CUVA_IEEEOUI);
@@ -2882,6 +3040,8 @@ static void hdmitx_set_cuva_hdr_vs_emds(struct cuva_hdr_vs_emds_para *data)
 	vs_emds[2].pb[5] = data->max_display_mastering_lum >> 8;
 	vs_emds[2].pb[6] = data->max_display_mastering_lum & 0xff;
 
+	hdmitx_hdr_sdr_clear_zero_vsif(hdev);
+	hdmitx_hdr_to_sdr_cancel();
 	cuva_emp_slot ^= 1;
 	memcpy(cuva_emp_buffer + cuva_emp_slot * 3, vs_emds, sizeof(vs_emds));
 	phys_ptr = cuva_emp_dma + cuva_emp_slot * sizeof(vs_emds);
@@ -3033,6 +3193,8 @@ static ssize_t show_config(struct device *dev,
 	struct device_attribute *attr, char *buf)
 {
 	int pos = 0;
+	unsigned long flags, now;
+	unsigned int hdr_sdr_pending_ms = 0;
 	unsigned char *conf;
 	struct hdmitx_dev *hdev = &hdmitx_device;
 	int colour_depths[] = { 8, 10, 12, 16 };
@@ -3047,7 +3209,25 @@ static ssize_t show_config(struct device *dev,
 	unsigned int reg_hdmi_pll = P_HHI_HDMI_PLL_CNTL;
 	unsigned int reg_vid_pll = P_HHI_VID_PLL_CLK_DIV;
 
+	spin_lock_irqsave(&hdev->edid_spinlock, flags);
+	if (hdev->para) {
+		if (hdmitx_hdr10p_en())
+			eotf = eotf_hdr10p[hdmitx_get_cur_hdr10p_st() & ~HDMI_HDR10P_TYPE];
+		else if (hdmitx_dv_en())
+			eotf = eotf_DV[hdmitx_get_cur_dv_st() & ~HDMI_DV_TYPE];
+		else if (hdmitx_hdr_en())
+			eotf = eotf_hdr[hdmitx_get_cur_hdr_st() & ~HDMI_HDR_TYPE];
+	}
+	if (hdr_sdr_pending) {
+		now = jiffies;
+		hdr_sdr_pending_ms = time_before(now, hdr_sdr_deadline) ?
+			max(1U, jiffies_to_msecs(hdr_sdr_deadline - now)) : 1;
+	}
+	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+
 	pos += snprintf(buf+pos, PAGE_SIZE, "cur_VIC: %d\n", hdev->cur_VIC);
+	pos += scnprintf(buf + pos, PAGE_SIZE - pos, "HDR SDR pending ms: %u\n",
+			 hdr_sdr_pending_ms);
 	if (hdev->cur_video_param)
 		pos += snprintf(buf+pos, PAGE_SIZE,
 			"cur_video_param->VIC=%d\n",
@@ -3061,13 +3241,6 @@ static ssize_t show_config(struct device *dev,
 		// YUV422
 		if (cs == COLORSPACE_YUV422)
 			cd = (~cd & 0x3);
-
-		if (hdmitx_hdr10p_en())
-			eotf = eotf_hdr10p[hdmitx_get_cur_hdr10p_st() & ~HDMI_HDR10P_TYPE];
-		else if (hdmitx_dv_en())
-			eotf = eotf_DV[hdmitx_get_cur_dv_st() & ~HDMI_DV_TYPE];
-		else if (hdmitx_hdr_en())
-			eotf = eotf_hdr[hdmitx_get_cur_hdr_st() & ~HDMI_HDR_TYPE];
 
 		pos += snprintf(buf+pos, PAGE_SIZE, "VIC: %d %s\n",
 				hdmitx_device.cur_VIC, para->name);
@@ -3292,7 +3465,9 @@ static ssize_t store_config(struct device *dev,
 
 	pr_info("hdmitx: config: %s\n", buf);
 
-	if (strncmp(buf, "unplug_powerdown", 16) == 0) {
+	if (sysfs_streq(buf, "flush_hdr_sdr")) {
+		hdmitx_hdr_to_sdr_flush();
+	} else if (strncmp(buf, "unplug_powerdown", 16) == 0) {
 		if (buf[16] == '0')
 			hdmitx_device.unplug_powerdown = 0;
 		else
@@ -6972,8 +7147,6 @@ static int hdmi_task_handle(void *data)
 			      HDMI_WAKEUP);
 	hdmitx_set_uevent(HDMITX_HDCPPWR_EVENT, HDMI_WAKEUP);
 
-	INIT_WORK(&hdmitx_device->work_hdr, hdr_work_func);
-	INIT_DELAYED_WORK(&hdr_sdr_dwork, hdr_sdr_dwork_func);
 	hdmitx_device->hdmi_wq = alloc_workqueue(DEVICE_NAME,
 		WQ_HIGHPRI | WQ_CPU_INTENSIVE, 0);
 	INIT_DELAYED_WORK(&hdmitx_device->work_hpd_plugin,
@@ -7665,6 +7838,10 @@ static int amhdmitx_probe(struct platform_device *pdev)
 	}
 
 	amhdmitx_clktree_probe(&(pdev->dev));
+	INIT_WORK(&hdmitx_device.work_hdr, hdr_work_func);
+	INIT_DELAYED_WORK(&hdr_sdr_dwork, hdr_sdr_dwork_func);
+	INIT_DELAYED_WORK(&hdr_sdr_retire_work, hdr_sdr_retire_work_func);
+	hdr_sdr_paused = HDR_SDR_INIT;
 
 	r = alloc_chrdev_region(&(hdmitx_device.hdmitx_id), 0, HDMI_TX_COUNT,
 		DEVICE_NAME);
@@ -7802,6 +7979,7 @@ static int amhdmitx_probe(struct platform_device *pdev)
 #endif
 
 	hdmitx_extcon_register(pdev, dev);
+	hdmitx_hdr_sdr_resume(&hdmitx_device, HDR_SDR_INIT);
 
 	/* update fmt_attr */
 	// hdmitx_init_fmt_attr(&hdmitx_device);
@@ -7816,9 +7994,12 @@ static int amhdmitx_remove(struct platform_device *pdev)
 {
 	struct device *dev = hdmitx_device.hdtx_dev;
 
+#ifdef CONFIG_AMLOGIC_LEGACY_EARLY_SUSPEND
+	unregister_early_suspend(&hdmitx_early_suspend_handler);
+#endif
+	unregister_reboot_notifier(&hdmitx_device.nb);
+	hdmitx_hdr_sdr_pause(&hdmitx_device, HDR_SDR_SHUTDOWN);
 	hdmitx_set_cuva_hdr_vs_emds(NULL);
-	cancel_delayed_work_sync(&hdr_sdr_dwork);
-	cancel_work_sync(&hdmitx_device.work_hdr);
 
 	if (hdmitx_device.hwop.uninit)
 		hdmitx_device.hwop.uninit(&hdmitx_device);
@@ -7908,10 +8089,16 @@ static int amhdmitx_remove(struct platform_device *pdev)
 	return 0;
 }
 
+static void amhdmitx_shutdown(struct platform_device *pdev)
+{
+	hdmitx_hdr_sdr_pause(&hdmitx_device, HDR_SDR_SHUTDOWN);
+}
+
 #ifdef CONFIG_PM
 static int amhdmitx_suspend(struct platform_device *pdev,
 	pm_message_t state)
 {
+	hdmitx_hdr_sdr_pause(&hdmitx_device, HDR_SDR_SYSTEM_SUSPEND);
 	hdmitx_device.hwop.cntlddc(&hdmitx_device,
 		DDC_RESET_HDCP, 0);
 	pr_info("amhdmitx: suspend and reset hdcp\n");
@@ -7924,6 +8111,7 @@ static int amhdmitx_resume(struct platform_device *pdev)
 
 	pr_debug("amhdmitx: I2C_REACTIVE\n");
 	hdev->hwop.cntlmisc(hdev, MISC_I2C_REACTIVE, 0);
+	hdmitx_hdr_sdr_resume(hdev, HDR_SDR_SYSTEM_SUSPEND);
 
 	return 0;
 }
@@ -7942,6 +8130,7 @@ static const struct of_device_id meson_amhdmitx_dt_match[] = {
 static struct platform_driver amhdmitx_driver = {
 	.probe	  = amhdmitx_probe,
 	.remove	 = amhdmitx_remove,
+	.shutdown = amhdmitx_shutdown,
 #ifdef CONFIG_PM
 	.suspend	= amhdmitx_suspend,
 	.resume	 = amhdmitx_resume,
