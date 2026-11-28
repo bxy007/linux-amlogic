@@ -2287,26 +2287,26 @@ static bool hdmitx_vsif_en(void)
 	hdmitx_rd_reg(HDMITX_DWC_FC_VSDIEEEID1) << 8 | \
 	hdmitx_rd_reg(HDMITX_DWC_FC_VSDIEEEID2) << 16)
 
+static enum hdmi_tf_type hdmitx_decode_dv_vsif(unsigned int oui,
+	unsigned int len, unsigned int payload0)
+{
+	/* HDMI 1.4b uses a 24-byte Dolby packet and a 5-byte HDMI VIC packet. */
+	if (oui == HDMI_IEEEOUI && len == 0x18)
+		return HDMI_DV_VSIF_STD;
+	if (oui != DOVI_IEEEOUI || len != 0x1b || !(payload0 & BIT(1)))
+		return HDMI_NONE;
+
+	return payload0 & BIT(0) ? HDMI_DV_VSIF_LL : HDMI_DV_VSIF_STD;
+}
+
 enum hdmi_tf_type hdmitx_get_cur_dv_st(void)
 {
-	enum hdmi_tf_type type = HDMI_NONE;
-	unsigned int ieee_code = 0;
-	unsigned int size = hdmitx_rd_reg(HDMITX_DWC_FC_VSDSIZE);
-	unsigned int cs = hdmitx_rd_reg(HDMITX_DWC_FC_AVICONF0) & 0x3;
-
 	if (!hdmitx_vsif_en())
-		return type;
+		return HDMI_NONE;
 
-	ieee_code = GET_IEEEOUI();
-
-	if ((ieee_code == HDMI_IEEEOUI && size == 0x18) ||
-	    (ieee_code == DOVI_IEEEOUI && size == 0x1b)) {
-		if (cs == 0x1) /* Y422 */
-			type = HDMI_DV_VSIF_LL;
-		if (cs == 0x0) /* RGB */
-			type = HDMI_DV_VSIF_STD;
-	}
-	return type;
+	return hdmitx_decode_dv_vsif(GET_IEEEOUI(),
+		hdmitx_rd_reg(HDMITX_DWC_FC_VSDSIZE),
+		hdmitx_rd_reg(HDMITX_DWC_FC_VSDPAYLOAD0));
 }
 
 enum hdmi_tf_type hdmitx_get_cur_hdr10p_st(void)
@@ -5399,8 +5399,8 @@ static void hdmitx_set_avi_colorimetry(struct hdmitx_dev *hdev, unsigned int cmd
 		hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF1, std + 1, 6, 2);
 		hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF2,
 				    std == HDMITX_CSC_BT2020 ? 6 : 0, 4, 3);
-		if (hdev->para && hdev->para->cs == COLORSPACE_RGB444 &&
-		    (hdmitx_rd_reg(HDMITX_DWC_MC_FLOWCTRL) & 1) &&
+		/* The DWC input is YUV, and only its RGB route enables CSC. */
+		if ((hdmitx_rd_reg(HDMITX_DWC_MC_FLOWCTRL) & BIT(0)) &&
 		    hdmitx_rd_reg(HDMITX_DWC_CSC_COEF_A2_MSB) !=
 			    hdmitx_csc_yuv_to_rgb[std].a2 >> 8) {
 			/* Preserve the active CSC depth, including forced 8-bit DVI. */

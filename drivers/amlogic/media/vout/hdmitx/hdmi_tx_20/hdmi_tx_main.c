@@ -86,6 +86,7 @@ static int set_disp_mode_auto(void);
 static void hdmitx_get_edid(struct hdmitx_dev *hdev);
 static void hdmitx_set_drm_pkt(struct master_display_info_s *data);
 static void hdmitx_hdr_to_sdr_flush(void);
+static bool hdmitx_dv_transport_cleared(void);
 enum hdr_sdr_pause_reason {
 	HDR_SDR_EARLY_SUSPEND = BIT(0),
 	HDR_SDR_SYSTEM_SUSPEND = BIT(1),
@@ -123,7 +124,8 @@ static DEFINE_MUTEX(getedid_mutex);
 
 static struct hdmitx_dev hdmitx_device = {
 	.frac_rate_policy = 1,
-	.cec_func_config = 0x7f
+	.cec_func_config = 0x7f,
+	.edid_spinlock = __SPIN_LOCK_UNLOCKED(hdmitx_device.edid_spinlock),
 };
 
 static const struct dv_info dv_dummy;
@@ -143,6 +145,7 @@ struct vout_device_s hdmitx_vdev = {
 	.fresh_tx_cuva_hdr_vsif = hdmitx_set_cuva_hdr_vsif,
 	.fresh_tx_cuva_hdr_vs_emds = hdmitx_set_cuva_hdr_vs_emds,
 	.fresh_tx_emp_pkt = hdmitx_set_emp_pkt,
+	.dv_transport_cleared = hdmitx_dv_transport_cleared,
 };
 
 struct hdmi_config_platform_data *hdmi_pdata;
@@ -370,7 +373,9 @@ static void hdmitx_late_resume(struct early_suspend *h)
 
 	hdmitx_device.hwop.cntlconfig(&hdmitx_device,
 		CONF_AUDIO_MUTE_OP, AUDIO_MUTE);
+	mutex_lock(&setclk_mutex);
 	set_disp_mode_auto();
+	mutex_unlock(&setclk_mutex);
 
 	extcon_set_state_sync(hdmitx_extcon_hdmi, EXTCON_DISP_HDMI,
 		hdmitx_device.hpd_state);
@@ -444,9 +449,15 @@ static  int  set_disp_mode(const char *mode)
 	enum hdmi_vic vic = HDMI_1080p60;
 	struct hdmi_format_para *para = NULL;
 	struct hdmitx_dev *hdev = &hdmitx_device;
+	char wire_attr[sizeof(hdev->fmt_attr)];
+	unsigned long flags;
 
-	backup_dv_transport = -1;
-	para = hdmi_get_fmt_name(mode, hdev->fmt_attr);
+	spin_lock_irqsave(&hdev->edid_spinlock, flags);
+	WRITE_ONCE(backup_dv_transport, -1);
+	WRITE_ONCE(hdev->ready, 0);
+	memcpy(wire_attr, hdev->fmt_attr, sizeof(wire_attr));
+	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+	para = hdmi_get_fmt_name(mode, wire_attr);
 	hdev->para = para;
 
 	vic = hdmitx_edid_get_VIC(&hdmitx_device, mode, 1);
@@ -490,6 +501,11 @@ static  int  set_disp_mode(const char *mode)
 				(hdmitx_device.hpdmode == 2)?1:0);
 		}
 	}
+	spin_lock_irqsave(&hdev->edid_spinlock, flags);
+	WRITE_ONCE(hdev->ready, ret >= 0 && hdev->cur_VIC != HDMI_Unknown);
+	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+	if (READ_ONCE(hdev->ready) && is_dolby_vision_on())
+		dolby_vision_set_toggle_flag(2);
 	return ret;
 }
 
@@ -649,6 +665,22 @@ static int hdmitx_dv_transport(enum eotf_type eotf, enum mode_type tunnel)
 	}
 }
 
+static bool hdmitx_dv_transport_cleared(void)
+{
+	struct hdmitx_dev *hdev = &hdmitx_device;
+	unsigned long flags;
+	bool cleared;
+
+	spin_lock_irqsave(&hdev->edid_spinlock, flags);
+	cleared = READ_ONCE(hdev->ready) && READ_ONCE(hdev->hpd_state) &&
+		  READ_ONCE(hdev->cur_VIC) != HDMI_Unknown &&
+		  !hdmitx_dv_transport(hdev->hdmi_current_eotf_type,
+				       hdev->hdmi_current_tunnel_mode) &&
+		  !hdmitx_dv_en();
+	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+	return cleared;
+}
+
 static int set_disp_mode_auto(void)
 {
 	int ret =  -1;
@@ -657,17 +689,25 @@ static int set_disp_mode_auto(void)
 	struct hdmitx_dev *hdev = &hdmitx_device;
 	struct hdmi_format_para *para = NULL;
 	unsigned char mode[32];
+	char wire_attr[sizeof(hdev->fmt_attr)];
 	enum hdmi_vic vic = HDMI_Unknown;
 	int colour_depths[] = { 8, 10, 12, 16 };
 	char* colour_sampling[] = {"RGB","YUV422","YUV444","YUV420"};
-	enum eotf_type eotf = READ_ONCE(hdev->hdmi_current_eotf_type);
-	enum mode_type tunnel = READ_ONCE(hdev->hdmi_current_tunnel_mode);
-	int dv_transport = hdmitx_dv_transport(eotf, tunnel);
+	unsigned long flags;
+	enum eotf_type eotf;
+	enum mode_type tunnel;
+	int dv_transport;
 
 	memset(mode, 0, sizeof(mode));
 	/* Early returns and failed mode sets must not cache an unapplied format. */
-	backup_dv_transport = -1;
-	hdev->ready = 0;
+	spin_lock_irqsave(&hdev->edid_spinlock, flags);
+	eotf = hdev->hdmi_current_eotf_type;
+	tunnel = hdev->hdmi_current_tunnel_mode;
+	memcpy(wire_attr, hdev->fmt_attr, sizeof(wire_attr));
+	WRITE_ONCE(backup_dv_transport, -1);
+	WRITE_ONCE(hdev->ready, 0);
+	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+	dv_transport = hdmitx_dv_transport(eotf, tunnel);
 	hdmitx_hdr_to_sdr_flush();
 
 	/* get current vinfo */
@@ -695,7 +735,7 @@ static int set_disp_mode_auto(void)
 		hdev->hwop.cntlconfig(hdev, CONF_CLR_AVI_PACKET, 0);
 		hdev->hwop.cntlconfig(hdev, CONF_CLR_VSDB_PACKET, 0);
 		hdev->hwop.cntlmisc(hdev, MISC_TMDS_PHY_OP, TMDS_PHY_DISABLE);
-		hdev->para = hdmi_get_fmt_name("invalid", hdev->fmt_attr);
+		hdev->para = hdmi_get_fmt_name("invalid", wire_attr);
 		if (hdev->cedst_policy)
 			cancel_delayed_work(&hdev->work_cedst);
 		return -1;
@@ -722,12 +762,12 @@ static int set_disp_mode_auto(void)
 	 * as two different modes, such Scrambler
 	 * So if node "attr" contains 420, need append 420 to mode.
 	 */
-	if (strstr(hdev->fmt_attr, "420")) {
+	if (strstr(wire_attr, "420")) {
 		if (!strstr(mode, "420"))
 			strncat(mode, "420", 3);
 	}
 
-	para = hdmi_get_fmt_name(mode, hdev->fmt_attr);
+	para = hdmi_get_fmt_name(mode, wire_attr);
 	hdev->para = para;
 	vic = hdmitx_edid_get_VIC(hdev, mode, 1);
 
@@ -812,7 +852,7 @@ static int set_disp_mode_auto(void)
 			}
 			break;
 		default:
-			if (strstr(hdev->fmt_attr,"bit") != NULL) {
+			if (strstr(wire_attr, "bit")) {
 				pr_debug("hdmitx: display colourdepth is forced by attr to %d bits (VIC: %d)\n",
 					colour_depths[para->cd - COLORDEPTH_24B], vic);
 			} else {
@@ -883,7 +923,7 @@ static int set_disp_mode_auto(void)
 	pr_info(SYS "setting mode %s vic %d cs %d cd %d frac %d attr %s dv_transport %d\n",
 		mode, vic, hdev->para ? hdev->para->cs : -1,
 		hdev->para ? hdev->para->cd : -1,
-		hdev->frac_rate_policy, hdev->fmt_attr, dv_transport);
+		hdev->frac_rate_policy, wire_attr, dv_transport);
 
 	hdmitx_pre_display_init();
 
@@ -923,17 +963,19 @@ static int set_disp_mode_auto(void)
 		queue_delayed_work(hdev->cedst_wq, &hdev->work_cedst, 0);
 	}
 	hdev->output_blank_flag = 1;
-	hdev->ready = (ret >= 0) ? 1 : 0;
 	if (ret < 0)
 		pr_info(SYS "mode %s not set, phy left disabled, ret %d\n",
 			mode, ret);
 	edidinfo_attach_to_vinfo(hdev);
 	/* Cache only the constraints actually used for a successful mode set. */
 	if (ret >= 0) {
-		memcpy(hdev->backup_fmt_attr, hdev->fmt_attr, 16);
+		spin_lock_irqsave(&hdev->edid_spinlock, flags);
+		memcpy(hdev->backup_fmt_attr, wire_attr, sizeof(wire_attr));
 		hdev->backup_frac_rate_policy = hdev->frac_rate_policy;
 		hdev->backup_phy_idx = hdev->phy_idx;
-		backup_dv_transport = dv_transport;
+		WRITE_ONCE(backup_dv_transport, dv_transport);
+		WRITE_ONCE(hdev->ready, 1);
+		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 		if (is_dolby_vision_on())
 			dolby_vision_set_toggle_flag(2);
 	}
@@ -954,21 +996,29 @@ static ssize_t show_disp_mode(struct device *dev,
 static ssize_t store_disp_mode(struct device *dev,
 	struct device_attribute *attr, const char *buf, size_t count)
 {
+	mutex_lock(&setclk_mutex);
 	set_disp_mode(buf);
+	mutex_unlock(&setclk_mutex);
 	return count;
 }
 
 static ssize_t show_attr(struct device *dev,
 	struct device_attribute *attr, char *buf)
 {
-	int pos = 0;
-	if (!memcmp(hdmitx_device.fmt_attr, "default,", 7)) {
-		memset(hdmitx_device.fmt_attr, 0,
-			sizeof(hdmitx_device.fmt_attr));
-		hdmitx_fmt_attr(&hdmitx_device);
+	struct hdmitx_dev *hdev = &hdmitx_device;
+	char wire_attr[sizeof(hdev->fmt_attr)];
+	unsigned long flags;
+
+	mutex_lock(&setclk_mutex);
+	spin_lock_irqsave(&hdev->edid_spinlock, flags);
+	if (!memcmp(hdev->fmt_attr, "default,", 7) && hdev->para) {
+		memset(hdev->fmt_attr, 0, sizeof(hdev->fmt_attr));
+		hdmitx_fmt_attr(hdev);
 	}
-	pos += snprintf(buf + pos, PAGE_SIZE, "%s", hdmitx_device.fmt_attr);
-	return pos;
+	memcpy(wire_attr, hdev->fmt_attr, sizeof(wire_attr));
+	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+	mutex_unlock(&setclk_mutex);
+	return scnprintf(buf, PAGE_SIZE, "%.*s", (int)sizeof(wire_attr), wire_attr);
 }
 
 ssize_t store_attr(struct device *dev,
@@ -976,57 +1026,57 @@ ssize_t store_attr(struct device *dev,
 {
 	char tmp[sizeof(hdmitx_device.fmt_attr)];
 	char *p;
-	bool trigger_now = false;
+	bool preserve_attr = false;
+	unsigned long flags;
+	int ret = 0;
 
 	memset(tmp, 0, sizeof(tmp));
 	strncpy(tmp, buf, sizeof(tmp) - 1);
 	p = strstr(tmp, "now");
 	if (p) {
-		trigger_now = true;
-		/* Standalone "now" re-applies the active fmt_attr without clobbering it. */
-		if (p == tmp &&
-		    (p[3] == '\0' || p[3] == '\n' || p[3] == '\r' || p[3] == ' ')) {
-			int ret = set_disp_mode_auto();
-			return (ret < 0) ? ret : count;
-		}
+		preserve_attr = p == tmp &&
+			(!p[3] || p[3] == '\n' || p[3] == '\r' || p[3] == ' ');
 		/* Combined write such as "422,10bitnow": strip "now" before mode set. */
-		memmove(p, p + 3, strlen(p + 3) + 1);
+		if (!preserve_attr)
+			memmove(p, p + 3, strlen(p + 3) + 1);
 	}
 
-	memcpy(hdmitx_device.fmt_attr, tmp, sizeof(hdmitx_device.fmt_attr));
-	if (hdmitx_device.para) {
-		if (!memcmp(hdmitx_device.fmt_attr, "rgb", 3))
-			hdmitx_device.para->cs = COLORSPACE_RGB444;
-		else if (!memcmp(hdmitx_device.fmt_attr, "422", 3))
-			hdmitx_device.para->cs = COLORSPACE_YUV422;
-		else if (!memcmp(hdmitx_device.fmt_attr, "420", 3))
-			hdmitx_device.para->cs = COLORSPACE_YUV420;
-		else
-			hdmitx_device.para->cs = COLORSPACE_YUV444;
+	mutex_lock(&setclk_mutex);
+	/* Store the requested attr. Only a modeset applies it to the wire. */
+	if (!preserve_attr) {
+		spin_lock_irqsave(&hdmitx_device.edid_spinlock, flags);
+		memcpy(hdmitx_device.fmt_attr, tmp, sizeof(hdmitx_device.fmt_attr));
+		spin_unlock_irqrestore(&hdmitx_device.edid_spinlock, flags);
 	}
+	if (p)
+		ret = set_disp_mode_auto();
+	mutex_unlock(&setclk_mutex);
 
-	if (trigger_now) {
-		int ret = set_disp_mode_auto();
-		if (ret < 0)
-			return ret;
-	}
-
-	return count;
+	return ret < 0 ? ret : (ssize_t)count;
 }
 /*aud_mode attr*/
 
 void setup_attr(const char *buf)
 {
-	char attr[16] = {0};
+	struct hdmitx_dev *hdev = &hdmitx_device;
+	char attr[sizeof(hdev->fmt_attr)] = {0};
+	unsigned long flags;
 
-	memcpy(attr, buf, sizeof(attr));
-	memcpy(hdmitx_device.fmt_attr, attr, sizeof(hdmitx_device.fmt_attr));
+	strncpy(attr, buf, sizeof(attr) - 1);
+	spin_lock_irqsave(&hdev->edid_spinlock, flags);
+	memcpy(hdev->fmt_attr, attr, sizeof(attr));
+	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 }
 EXPORT_SYMBOL(setup_attr);
 
 void get_attr(char attr[16])
 {
-	memcpy(attr, hdmitx_device.fmt_attr, sizeof(hdmitx_device.fmt_attr));
+	struct hdmitx_dev *hdev = &hdmitx_device;
+	unsigned long flags;
+
+	spin_lock_irqsave(&hdev->edid_spinlock, flags);
+	memcpy(attr, hdev->fmt_attr, sizeof(hdev->fmt_attr));
+	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 }
 EXPORT_SYMBOL(get_attr);
 
@@ -2158,7 +2208,7 @@ static void hdmitx_set_drm_pkt(struct master_display_info_s *data)
 	if (hdr_status_pos != 4)
 		hdr_status_pos = 1;
 	/* if VSIF/DV or VSIF/HDR10P packet is enabled, disable it */
-	if (hdmitx_dv_en()) {
+	if (READ_ONCE(hdev->ready) && hdmitx_dv_en()) {
 		update_current_para(hdev);
 		hdev->hwop.cntlconfig(hdev, CONF_AVI_RGBYCC_INDIC,
 			hdev->para->cs);
@@ -2214,15 +2264,19 @@ static void hdmitx_set_drm_pkt(struct master_display_info_s *data)
 			pr_info("hdmitx_set_drm_pkt: HDR->SDR, DRM_DB[0]=%d, debounce_ms=%u\n",
 				DRM_DB[0], hdr_sdr_debounce_ms);
 			hdmitx_hdr_to_sdr_arm(hdev);
-		} else if (was_wcg_sdr && !hdr_sdr_pending) {
-			/* Both packets already describe SDR (or DRM was disabled).
-			 * Retire the optional zero DRM and restore normal AVI now. */
-			hdev->hwop.setpacket(HDMI_PACKET_DRM, NULL, NULL);
+		} else if (!hdr_sdr_pending && !hdr_sdr_paused &&
+			   (hdr_type == HDMI_NONE || hdr_type == HDMI_HDR_SDR) &&
+			   !hdmitx_hdr_sdr_has_live_owner()) {
+			/* A modeset or Dolby exit can leave inherited AVI colourimetry
+			 * even when the transmitter already has no HDR DRM to retire.
+			 */
 			hdev->hwop.cntlconfig(hdev, CONF_AVI_BT2020, CLR_AVI_BT2020);
-			hdev->hdmi_current_hdr_mode = 0;
-			if (!hdr_sdr_paused &&
-			    hdev->hdmi_current_hdr_mode != hdev->hdmi_last_hdr_mode)
-				schedule_work(&hdev->work_hdr);
+			if (was_wcg_sdr) {
+				hdev->hwop.setpacket(HDMI_PACKET_DRM, NULL, NULL);
+				hdev->hdmi_current_hdr_mode = 0;
+				if (hdev->hdmi_current_hdr_mode != hdev->hdmi_last_hdr_mode)
+					schedule_work(&hdev->work_hdr);
+			}
 		}
 		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 		return;
@@ -2401,10 +2455,9 @@ void hdmitx_set_vsif_pkt(enum eotf_type type,
 	unsigned char len = 0;
 	unsigned int vic = hdev->cur_VIC;
 	unsigned int hdmi_vic_4k_flag = 0;
-	static enum eotf_type ltype = EOTF_T_NULL;
-	static uint8_t ltmode = -1;
 	enum hdmi_tf_type hdr_type = HDMI_NONE;
 	unsigned long flags = 0;
+	bool leaving_dovi;
 
 	hdmi_debug();
 	spin_lock_irqsave(&hdev->edid_spinlock, flags);
@@ -2439,9 +2492,22 @@ void hdmitx_set_vsif_pkt(enum eotf_type type,
 			hsty_vsif_config_num = 8;
 	}
 
-	if (hdev->ready == 0) {
-		ltype = EOTF_T_NULL;
-		ltmode = -1;
+	if (!READ_ONCE(hdev->ready)) {
+		if (type == EOTF_T_NULL && signal_sdr) {
+			bool was_dovi = hdmitx_dv_transport(
+				hdev->hdmi_current_eotf_type,
+				hdev->hdmi_current_tunnel_mode) != 0;
+
+			hdev->hdmi_current_eotf_type = EOTF_T_NULL;
+			hdev->hdmi_current_tunnel_mode = 0;
+			hdev->hdmi_current_signal_sdr = true;
+			hdev->dv_src_feature = 0;
+			if (was_dovi) {
+				hdev->hdr_transfer_feature = T_BT709;
+				hdev->hdr_color_feature = C_BT709;
+				hdev->colormetry = 0;
+			}
+		}
 		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 		return;
 	}
@@ -2483,6 +2549,9 @@ void hdmitx_set_vsif_pkt(enum eotf_type type,
 			memcpy(&ld, data, sizeof(*data));
 	}
 
+	leaving_dovi = type == EOTF_T_NULL && signal_sdr &&
+		(hdmitx_dv_transport(hdev->hdmi_current_eotf_type,
+				     hdev->hdmi_current_tunnel_mode) || hdmitx_dv_en());
 	if ((hdev->hdmi_current_eotf_type != type) ||
 		(hdev->hdmi_current_tunnel_mode != tunnel_mode) ||
 		(hdev->hdmi_current_signal_sdr != signal_sdr)) {
@@ -2498,14 +2567,23 @@ void hdmitx_set_vsif_pkt(enum eotf_type type,
 	/* if DRM/HDR packet is enabled, disable it */
 	hdr_type = hdmitx_get_cur_hdr_st();
 	if (!signal_sdr || type == EOTF_T_DOLBYVISION ||
-	    type == EOTF_T_LL_MODE || type == EOTF_T_DV_AHEAD)
+	    type == EOTF_T_LL_MODE || type == EOTF_T_DV_AHEAD) {
+		if (type == EOTF_T_DOLBYVISION || type == EOTF_T_LL_MODE)
+			clear_hdr10plus_flag = false;
 		hdmitx_hdr_to_sdr_cancel();
-	else if (hdr_type != HDMI_NONE && hdr_type != HDMI_HDR_SDR) {
+	} else if (hdr_type != HDMI_NONE && hdr_type != HDMI_HDR_SDR) {
 		pr_info("hdmitx_set_vsif_pkt: HDR->SDR, hdr_type=%d, debounce_ms=%u\n",
 			hdr_type, hdr_sdr_debounce_ms);
 		hdev->hdr_transfer_feature = T_BT709;
 		hdev->hdr_color_feature = C_BT709;
 		hdmitx_hdr_to_sdr_arm(hdev);
+	} else if (leaving_dovi) {
+		/* DV disabled the old DRM packet, so there is no HDR packet to
+		 * debounce. Restore the same colorimetry in the next modeset.
+		 */
+		hdev->hdr_transfer_feature = T_BT709;
+		hdev->hdr_color_feature = C_BT709;
+		hdev->colormetry = 0;
 	}
 
 	/*ver0 and ver1_15 and ver1_12bit with ll= 0 use hdmi 1.4b VSIF*/
@@ -3188,6 +3266,52 @@ static void hdmitx_set_emp_pkt(unsigned char *data, unsigned int type,
 	hdev->hwop.cntlconfig(hdev, CONF_EMP_PHY_ADDR, phys_ptr);
 }
 
+/* The AVI colorspace can change without reprogramming the pixel packer.
+ * The DWC input is YUV; the CSC selects RGB and the VPU selects 4:2:0.
+ */
+static bool hdmitx_decode_pixel_format(unsigned int vp_conf,
+	unsigned int vp_remap, unsigned int vp_pr_cd, unsigned int vpu_fmt,
+	bool csc_enabled, unsigned int *cs, unsigned int *depth)
+{
+	static const unsigned int depth_bits[] = { 8, 10, 12, 16 };
+	unsigned int depth_code = (vp_pr_cd >> 4) & 0xf;
+
+	switch (vp_conf & 0x3) {
+	case 1: /* YUV422 remapper */
+		if (csc_enabled || !(vp_conf & BIT(3)) || (vp_remap & 0x3) == 3)
+			return false;
+		*cs = COLORSPACE_YUV422;
+		*depth = depth_bits[vp_remap & 0x3];
+		return true;
+	case 0: /* deep-color pixel packing */
+		if (!(vp_conf & BIT(5)) || depth_code < COLORDEPTH_30B ||
+		    depth_code > COLORDEPTH_48B)
+			return false;
+		break;
+	default: /* 8-bit bypass */
+		if (!(vp_conf & BIT(6)) ||
+		    (depth_code && depth_code != COLORDEPTH_24B))
+			return false;
+		depth_code = COLORDEPTH_24B;
+		break;
+	}
+
+	switch (vpu_fmt & 0x3) {
+	case 0:
+		*cs = csc_enabled ? COLORSPACE_RGB444 : COLORSPACE_YUV444;
+		break;
+	case 2:
+		if (csc_enabled)
+			return false;
+		*cs = COLORSPACE_YUV420;
+		break;
+	default:
+		return false;
+	}
+	*depth = depth_bits[depth_code - COLORDEPTH_24B];
+	return true;
+}
+
 /*config attr*/
 static ssize_t show_config(struct device *dev,
 	struct device_attribute *attr, char *buf)
@@ -3195,28 +3319,58 @@ static ssize_t show_config(struct device *dev,
 	int pos = 0;
 	unsigned long flags, now;
 	unsigned int hdr_sdr_pending_ms = 0;
+	unsigned int avi_conf0 = 0, avi_conf1 = 0, avi_conf2 = 0, avi_conf3 = 0;
+	unsigned int video_map = 0, physical_cs = 0, physical_depth = 0;
+	unsigned int vp_conf = 0, vp_remap = 0, vp_pr_cd = 0, vpu_fmt = 0;
+	bool physical_ready = false, csc_enabled = false;
+	bool physical_known = false;
+	int dv_transport, applied_dv_transport, frac_rate_policy;
+	enum hdmi_vic cur_vic;
+	enum hdmi_tf_type packet_type = HDMI_NONE;
+	const struct hdmi_format_para *para;
+	const struct hdmitx_vidpara *video_param;
 	unsigned char *conf;
 	struct hdmitx_dev *hdev = &hdmitx_device;
-	int colour_depths[] = { 8, 10, 12, 16 };
+	unsigned int colour_depths[] = { 8, 10, 12, 16 };
 	char* pix_fmt[] = {"RGB","YUV422","YUV444","YUV420"};
 	char* eotf_hdr[] = {"unknown", "HDR10","HLG","HDR","SDR"};
 	char* eotf_DV[] = {"unknown", "DV-Std","DV-LL"};
 	char* eotf_hdr10p[] = {"unknown", "HDR10+"};
 	char* eotf = eotf_hdr[4];
-	char* range[] = {"default","limited","full"};
+	char* range[] = {"default","limited","full","reserved","reserved"};
 	char* colourimetry[] = {"default", "BT.601", "BT.709", "xvYCC601","xvYCC709",
 	"sYCC601","Adobe_YCC601","Adobe_RGB","BT.2020c","BT.2020nc","P3 D65","P3 DCI"};
 	unsigned int reg_hdmi_pll = P_HHI_HDMI_PLL_CNTL;
 	unsigned int reg_vid_pll = P_HHI_VID_PLL_CLK_DIV;
 
 	spin_lock_irqsave(&hdev->edid_spinlock, flags);
-	if (hdev->para) {
-		if (hdmitx_hdr10p_en())
-			eotf = eotf_hdr10p[hdmitx_get_cur_hdr10p_st() & ~HDMI_HDR10P_TYPE];
-		else if (hdmitx_dv_en())
-			eotf = eotf_DV[hdmitx_get_cur_dv_st() & ~HDMI_DV_TYPE];
-		else if (hdmitx_hdr_en())
-			eotf = eotf_hdr[hdmitx_get_cur_hdr_st() & ~HDMI_HDR_TYPE];
+	dv_transport = hdmitx_dv_transport(hdev->hdmi_current_eotf_type,
+					  hdev->hdmi_current_tunnel_mode);
+	applied_dv_transport = READ_ONCE(backup_dv_transport);
+	cur_vic = READ_ONCE(hdev->cur_VIC);
+	frac_rate_policy = hdev->backup_frac_rate_policy;
+	para = READ_ONCE(hdev->para);
+	video_param = READ_ONCE(hdev->cur_video_param);
+	if (para) {
+		packet_type = hdmitx_get_cur_hdr10p_st();
+		if (packet_type == HDMI_NONE)
+			packet_type = hdmitx_get_cur_dv_st();
+		if (packet_type == HDMI_NONE)
+			packet_type = hdmitx_get_cur_hdr_st();
+		avi_conf0 = hdmitx_rd_reg(HDMITX_DWC_FC_AVICONF0);
+		avi_conf1 = hdmitx_rd_reg(HDMITX_DWC_FC_AVICONF1);
+		avi_conf2 = hdmitx_rd_reg(HDMITX_DWC_FC_AVICONF2);
+		avi_conf3 = hdmitx_rd_reg(HDMITX_DWC_FC_AVICONF3);
+		video_map = hdmitx_rd_reg(HDMITX_DWC_TX_INVID0);
+		physical_ready = READ_ONCE(hdev->ready) && READ_ONCE(hdev->hpd_state) &&
+			cur_vic != HDMI_Unknown;
+		if (physical_ready) {
+			vp_conf = hdmitx_rd_reg(HDMITX_DWC_VP_CONF);
+			vp_remap = hdmitx_rd_reg(HDMITX_DWC_VP_REMAP);
+			vp_pr_cd = hdmitx_rd_reg(HDMITX_DWC_VP_PR_CD);
+			vpu_fmt = hd_read_reg(P_VPU_HDMI_FMT_CTRL);
+			csc_enabled = hdmitx_rd_reg(HDMITX_DWC_MC_FLOWCTRL) & BIT(0);
+		}
 	}
 	if (hdr_sdr_pending) {
 		now = jiffies;
@@ -3225,47 +3379,66 @@ static ssize_t show_config(struct device *dev,
 	}
 	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 
-	pos += snprintf(buf+pos, PAGE_SIZE, "cur_VIC: %d\n", hdev->cur_VIC);
+	if ((packet_type & HDMI_HDR10P_TYPE) == HDMI_HDR10P_TYPE)
+		eotf = eotf_hdr10p[packet_type & ~HDMI_HDR10P_TYPE];
+	else if (packet_type & HDMI_DV_TYPE)
+		eotf = eotf_DV[packet_type & ~HDMI_DV_TYPE];
+	else if (packet_type & HDMI_HDR_TYPE)
+		eotf = eotf_hdr[packet_type & ~HDMI_HDR_TYPE];
+	if (physical_ready)
+		physical_known = hdmitx_decode_pixel_format(vp_conf, vp_remap,
+			vp_pr_cd, vpu_fmt, csc_enabled, &physical_cs, &physical_depth);
+
+	pos += scnprintf(buf + pos, PAGE_SIZE - pos, "cur_VIC: %d\n", cur_vic);
 	pos += scnprintf(buf + pos, PAGE_SIZE - pos, "HDR SDR pending ms: %u\n",
 			 hdr_sdr_pending_ms);
-	if (hdev->cur_video_param)
-		pos += snprintf(buf+pos, PAGE_SIZE,
+	pos += scnprintf(buf + pos, PAGE_SIZE - pos,
+			 "DV transport: %d\nApplied DV transport: %d\n",
+			 dv_transport, applied_dv_transport);
+	if (physical_known)
+		pos += scnprintf(buf + pos, PAGE_SIZE - pos,
+				 "Physical colourspace: %s\nPhysical colour depth: %u-bit\n",
+				 pix_fmt[physical_cs], physical_depth);
+	else
+		pos += scnprintf(buf + pos, PAGE_SIZE - pos,
+				 "Physical colourspace: unknown\nPhysical colour depth: unknown\n");
+	if (video_param)
+		pos += scnprintf(buf + pos, PAGE_SIZE - pos,
 			"cur_video_param->VIC=%d\n",
-			hdev->cur_video_param->VIC);
-	if (hdev->para) {
-		struct hdmi_format_para *para;
-		int cs = hdmitx_rd_reg(HDMITX_DWC_FC_AVICONF0) & 0x3;
-		int cd = (hdmitx_rd_reg(HDMITX_DWC_TX_INVID0) & 0x6) >> 1;
-		para = hdev->para;
+			video_param->VIC);
+	if (para) {
+		unsigned int cs = avi_conf0 & 0x3;
+		unsigned int cd = (video_map & 0x6) >> 1;
 
 		// YUV422
 		if (cs == COLORSPACE_YUV422)
 			cd = (~cd & 0x3);
 
-		pos += snprintf(buf+pos, PAGE_SIZE, "VIC: %d %s\n",
-				hdmitx_device.cur_VIC, para->name);
-		if (pos < PAGE_SIZE)
-			pos += snprintf(buf + pos, PAGE_SIZE - pos, "Frac rate policy: %d\n",
-					hdev->backup_frac_rate_policy);
-		pos += snprintf(buf + pos, PAGE_SIZE, "Colour depth: %d-bit\nColourspace: %s\nColour range: %s\nEOTF: %s\nYCC colour range: %s\n",
-				colour_depths[cd],
+		pos += scnprintf(buf + pos, PAGE_SIZE - pos, "VIC: %d %s\n",
+				cur_vic, para->name);
+		pos += scnprintf(buf + pos, PAGE_SIZE - pos, "Frac rate policy: %d\n",
+				frac_rate_policy);
+		pos += scnprintf(buf + pos, PAGE_SIZE - pos,
+				"Colour depth: %u-bit\nColourspace: %s\nColour range: %s\nEOTF: %s\nYCC colour range: %s\n",
+				physical_known ? physical_depth : colour_depths[cd],
 				pix_fmt[cs],
-				range[(hdmitx_rd_reg(HDMITX_DWC_FC_AVICONF2) & 0xc) >> 2],
+				range[(avi_conf2 & 0xc) >> 2],
 				eotf,
-				range[((hdmitx_rd_reg(HDMITX_DWC_FC_AVICONF3) & 0xc) >> 2) + 1]);
-        if (((hdmitx_rd_reg(HDMITX_DWC_FC_AVICONF1) & 0xc0) >> 6) < 0x3)
-			pos += snprintf(buf + pos, PAGE_SIZE, "Colourimetry: %s\n",
-					colourimetry[(hdmitx_rd_reg(HDMITX_DWC_FC_AVICONF1) & 0xc0) >> 6]);
-        else
-			pos += snprintf(buf + pos, PAGE_SIZE, "Colourimetry: %s\n",
-					colourimetry[((hdmitx_rd_reg(HDMITX_DWC_FC_AVICONF2) & 0x70) >> 4) + 3]);
+				range[((avi_conf3 & 0xc) >> 2) + 1]);
+		if (((avi_conf1 & 0xc0) >> 6) < 0x3)
+			pos += scnprintf(buf + pos, PAGE_SIZE - pos, "Colourimetry: %s\n",
+					colourimetry[(avi_conf1 & 0xc0) >> 6]);
+		else
+			pos += scnprintf(buf + pos, PAGE_SIZE - pos, "Colourimetry: %s\n",
+					colourimetry[((avi_conf2 & 0x70) >> 4) + 3]);
 
 		if (hdev->chip_type >= MESON_CPU_ID_SC2) {
 			reg_hdmi_pll = P_ANACTRL_HDMIPLL_CTRL0;
 			reg_vid_pll = P_CLKCTRL_VID_PLL_CLK_DIV;
 		}
 
-		pos += snprintf(buf + pos, PAGE_SIZE, "PLL clock: 0x%08x, Vid clock div 0x%08x\n",
+		pos += scnprintf(buf + pos, PAGE_SIZE - pos,
+				"PLL clock: 0x%08x, Vid clock div 0x%08x\n",
 				hd_read_reg(reg_hdmi_pll),
 				hd_read_reg(reg_vid_pll));
 	}
@@ -3283,7 +3456,7 @@ static ssize_t show_config(struct device *dev,
 	default:
 		conf = "none";
 	}
-	pos += snprintf(buf+pos, PAGE_SIZE, "audio config: %s\n", conf);
+	pos += scnprintf(buf + pos, PAGE_SIZE - pos, "audio config: %s\n", conf);
 
 	switch (hdev->hdmi_audio_off_flag) {
 	case 0:
@@ -3295,7 +3468,7 @@ static ssize_t show_config(struct device *dev,
 	default:
 		conf = "none";
 	}
-	pos += snprintf(buf+pos, PAGE_SIZE, "audio on/off: %s\n", conf);
+	pos += scnprintf(buf + pos, PAGE_SIZE - pos, "audio on/off: %s\n", conf);
 
 	switch (hdev->tx_aud_src) {
 	case 0:
@@ -3307,7 +3480,7 @@ static ssize_t show_config(struct device *dev,
 	default:
 		conf = "none";
 	}
-	pos += snprintf(buf+pos, PAGE_SIZE, "audio source: %s\n", conf);
+	pos += scnprintf(buf + pos, PAGE_SIZE - pos, "audio source: %s\n", conf);
 
 	switch (hdev->cur_audio_param.type) {
 	case CT_REFER_TO_STREAM:
@@ -3361,7 +3534,7 @@ static ssize_t show_config(struct device *dev,
 	default:
 		conf = "MAX";
 	}
-	pos += snprintf(buf+pos, PAGE_SIZE, "audio type: %s\n", conf);
+	pos += scnprintf(buf + pos, PAGE_SIZE - pos, "audio type: %s\n", conf);
 
 	switch (hdev->cur_audio_param.channel_num) {
 	case CC_REFER_TO_STREAM:
@@ -3391,7 +3564,7 @@ static ssize_t show_config(struct device *dev,
 	default:
 		conf = "MAX";
 	}
-	pos += snprintf(buf+pos, PAGE_SIZE, "audio channel num: %s\n", conf);
+	pos += scnprintf(buf + pos, PAGE_SIZE - pos, "audio channel num: %s\n", conf);
 
 	switch (hdev->cur_audio_param.sample_rate) {
 	case FS_REFER_TO_STREAM:
@@ -3424,7 +3597,7 @@ static ssize_t show_config(struct device *dev,
 	default:
 		conf = "MAX";
 	}
-	pos += snprintf(buf+pos, PAGE_SIZE, "audio sample rate: %s\n", conf);
+	pos += scnprintf(buf + pos, PAGE_SIZE - pos, "audio sample rate: %s\n", conf);
 
 	switch (hdev->cur_audio_param.sample_size) {
 	case SS_REFER_TO_STREAM:
@@ -3442,7 +3615,7 @@ static ssize_t show_config(struct device *dev,
 	default:
 		conf = "MAX";
 	}
-	pos += snprintf(buf+pos, PAGE_SIZE, "audio sample size: %s\n", conf);
+	pos += scnprintf(buf + pos, PAGE_SIZE - pos, "audio sample size: %s\n", conf);
 
 	if (hdev->flag_3dfp)
 		conf = "FramePacking";
@@ -3452,7 +3625,7 @@ static ssize_t show_config(struct device *dev,
 		conf = "TopBottom";
 	else
 		conf = "off";
-	pos += snprintf(buf+pos, PAGE_SIZE, "3D config: %s\n", conf);
+	pos += scnprintf(buf + pos, PAGE_SIZE - pos, "3D config: %s\n", conf);
 	return pos;
 }
 
@@ -6431,7 +6604,7 @@ static int hdmitx_module_disable(enum vmode_e cur_vmod)
 {
 	struct hdmitx_dev *hdev = &hdmitx_device;
 
-	backup_dv_transport = -1;
+	WRITE_ONCE(backup_dv_transport, -1);
 	hdev->hwop.cntlconfig(hdev, CONF_CLR_AVI_PACKET, 0);
 	hdev->hwop.cntlconfig(hdev, CONF_CLR_VSDB_PACKET, 0);
 	hdev->hwop.cntlmisc(hdev, MISC_TMDS_PHY_OP, TMDS_PHY_DISABLE);
@@ -6480,15 +6653,17 @@ static void hdmitx_set_bist(unsigned int num)
 static int hdmitx_check_same_vmodeattr(char *name)
 {
 	struct hdmitx_dev *hdev = &hdmitx_device;
+	unsigned long flags;
+	bool same;
 
-	if ((memcmp(hdev->backup_fmt_attr, hdev->fmt_attr, 16) == 0) &&
+	spin_lock_irqsave(&hdev->edid_spinlock, flags);
+	same = (memcmp(hdev->backup_fmt_attr, hdev->fmt_attr, 16) == 0) &&
 	    (hdev->backup_frac_rate_policy == hdev->frac_rate_policy) &&
 	    (hdev->backup_phy_idx == hdev->phy_idx) &&
-	    (backup_dv_transport == hdmitx_dv_transport(
-		READ_ONCE(hdev->hdmi_current_eotf_type),
-		READ_ONCE(hdev->hdmi_current_tunnel_mode))))
-		return 1;
-	return 0;
+	    (READ_ONCE(backup_dv_transport) == hdmitx_dv_transport(
+		hdev->hdmi_current_eotf_type, hdev->hdmi_current_tunnel_mode));
+	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+	return same;
 }
 
 static struct vout_server_s hdmitx_vout_server = {
@@ -7598,7 +7773,6 @@ static int amhdmitx_device_init(struct hdmitx_dev *hdmi_dev)
 	hdmitx_device.vid_mute_op = VIDEO_NONE_OP;
 	/* init debug param */
 	hdmitx_device.debug_param.avmute_frame = 0;
-	spin_lock_init(&hdmitx_device.edid_spinlock);
 	return 0;
 }
 

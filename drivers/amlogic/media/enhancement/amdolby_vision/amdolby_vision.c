@@ -98,13 +98,29 @@ static struct amdolby_vision_dev_s amdolby_vision_dev;
 struct dv_device_data_s dv_meson_dev;
 
 static unsigned int dolby_vision_mode = DOLBY_VISION_OUTPUT_MODE_BYPASS;
+static DEFINE_SPINLOCK(dv_output_lock);
+static u32 dv_output_generation = 1;
+static u32 dv_core_output_generation;
+static u32 dv_packet_output_generation;
+static int dv_core_output_mode = -1;
+static unsigned int dv_core_output_register_mode;
+static bool dv_core_output_post_matrix;
+static bool dv_context_reset_pending;
 static int dolby_vision_mode_set(const char *val, const struct kernel_param *kp);
+static int dv_committed_output_mode_get(char *buf, const struct kernel_param *kp);
+static void dv_enable_locked(int enable);
 static const struct kernel_param_ops dolby_vision_mode_ops = {
 	.set = dolby_vision_mode_set,
 	.get = param_get_uint,
 };
 module_param_cb(dolby_vision_mode, &dolby_vision_mode_ops, &dolby_vision_mode, 0664);
 MODULE_PARM_DESC(dolby_vision_mode, "\n dolby_vision_mode\n");
+
+static const struct kernel_param_ops dv_committed_output_mode_ops = {
+	.get = dv_committed_output_mode_get,
+};
+module_param_cb(dv_committed_output_mode, &dv_committed_output_mode_ops, NULL, 0444);
+MODULE_PARM_DESC(dv_committed_output_mode, "Applied core and HDMI output mode (-1 while pending)");
 
 static unsigned int dolby_vision_target_mode = DOLBY_VISION_OUTPUT_MODE_BYPASS;
 module_param(dolby_vision_target_mode, uint, 0444);
@@ -1837,6 +1853,7 @@ static struct platform_device *dovi_pdev;
 /* update all core */
 static u32 stb_core_setting_update_flag = CP_FLAG_CHANGE_ALL;
 static bool stb_core2_const_flag;
+static u32 stb_core_previous_update_flags;
 
 /* 256+(256*4+256*2)*4/8 64bit */
 #define STB_DMA_TBL_SIZE (256+(256*4+256*2)*4/8)
@@ -1922,24 +1939,52 @@ static inline int is_graphics_output_off(void)
 		return (!(READ_VPP_REG(VPP_MISC) & (1 << 12)));
 }
 
+static bool dv_is_ipt_mode(unsigned int mode)
+{
+	return mode == DOLBY_VISION_OUTPUT_MODE_IPT ||
+	       mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL;
+}
+
+static bool dv_is_sdr_core_mode(unsigned int mode)
+{
+	return mode == DOLBY_VISION_OUTPUT_MODE_SDR10 ||
+	       mode == DOLBY_VISION_OUTPUT_MODE_SDR8;
+}
+
+static bool dv_exit_dovi_transport(const struct vinfo_s *vinfo)
+{
+	struct vout_device_s *vdev = vinfo ? vinfo->vout_device : NULL;
+
+	if (!vdev)
+		return false;
+	if (vdev->fresh_tx_vsif_pkt)
+		vdev->fresh_tx_vsif_pkt(EOTF_T_NULL, 0, NULL, true);
+	return !vdev->dv_transport_cleared || vdev->dv_transport_cleared();
+}
+
 static int dolby_vision_mode_set(const char *val, const struct kernel_param *kp)
 {
-	unsigned int prev = dolby_vision_mode;
-	int ret = param_set_uint(val, kp);
+	const struct vinfo_s *vinfo;
+	unsigned int prev, mode;
+	unsigned long flags;
+	int ret = kstrtouint(val, 0, &mode);
 
-	if (ret == 0 && dolby_vision_enable && is_meson_box2() &&
-	    (prev == DOLBY_VISION_OUTPUT_MODE_IPT ||
-	     prev == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL) &&
-	    dolby_vision_mode != DOLBY_VISION_OUTPUT_MODE_IPT &&
-	    dolby_vision_mode != DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL) {
-		const struct vinfo_s *vinfo = get_current_vinfo();
-		if (vinfo && vinfo->vout_device && vinfo->vout_device->fresh_tx_vsif_pkt)
-			vinfo->vout_device->fresh_tx_vsif_pkt(EOTF_T_NULL, 0, NULL, true);
-		if (debug_dolby & 2)
-			pr_dolby_dbg("dolby_vision_mode: leaving DV (%u->%u): immediate VSIF EOTF clear\n",
-				     prev, dolby_vision_mode);
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&dv_output_lock, flags);
+	prev = dolby_vision_mode;
+	WRITE_ONCE(dolby_vision_mode, mode);
+	if (!++dv_output_generation)
+		dv_output_generation = 1;
+	if (dolby_vision_enable && is_meson_box2() && !dv_is_ipt_mode(mode)) {
+		vinfo = get_current_vinfo();
+		if (dv_is_ipt_mode(prev) || (vinfo && vinfo->vout_device &&
+		    vinfo->vout_device->dv_transport_cleared &&
+		    !vinfo->vout_device->dv_transport_cleared()))
+			dv_exit_dovi_transport(vinfo);
 	}
-	return ret;
+	spin_unlock_irqrestore(&dv_output_lock, flags);
+	return 0;
 }
 
 static u32 CORE1_BASE;
@@ -2024,6 +2069,38 @@ static inline void WRITE_VPP_DV_REG_BITS(u32 adr, u32 val, u32 start, u32 len)
 	WRITE_VPP_REG_BITS(adr, val, start, len);
 }
 
+static int dv_committed_output_mode_get(char *buf, const struct kernel_param *kp)
+{
+	const struct vinfo_s *vinfo = get_current_vinfo();
+	struct vout_device_s *vdev = vinfo ? vinfo->vout_device : NULL;
+	unsigned long flags;
+	int mode = -1;
+
+	spin_lock_irqsave(&dv_output_lock, flags);
+	if (!dolby_vision_enable && !is_dolby_vision_on() &&
+	    dolby_vision_mode == DOLBY_VISION_OUTPUT_MODE_BYPASS &&
+	    (!is_meson_box2() || !(READ_VPP_DV_REG(VPP_DOLBY_CTRL) & BIT(3)))) {
+		mode = DOLBY_VISION_OUTPUT_MODE_BYPASS;
+	} else if (dolby_vision_enable && dolby_vision_on &&
+		   dv_core_output_generation == dv_output_generation &&
+		   dv_packet_output_generation == dv_output_generation &&
+		   dv_core_output_mode == dolby_vision_mode) {
+		mode = dv_core_output_mode;
+		if (!dv_is_ipt_mode(mode) && vdev && vdev->dv_transport_cleared &&
+		    !vdev->dv_transport_cleared())
+			mode = -1;
+		else if (is_meson_box2() && !dv_is_ipt_mode(mode) &&
+		    ((READ_VPP_DV_REG(DOLBY_CORE3_REG_START + 1) & 7) !=
+		     dv_core_output_register_mode ||
+		     (dv_core_output_post_matrix &&
+		      ((READ_VPP_DV_REG(VPP_DOLBY_CTRL) & GENMASK(7, 6)) != GENMASK(7, 6) ||
+		       !(READ_VPP_DV_REG(VPP_MATRIX_CTRL) & BIT(0))))))
+			mode = -1;
+	}
+	spin_unlock_irqrestore(&dv_output_lock, flags);
+	return scnprintf(buf, PAGE_SIZE, "%d\n", mode);
+}
+
 /* Apply the same VPP 12-bit precision policy during initial setup and live
  * mode changes. Wire 12->10 rounding/dithering on VPU_HDMI_FMT_CTRL is owned
  * by hdmitx_set_enc_hw() based on actual HDMI wire color_depth.
@@ -2065,72 +2142,59 @@ static u32 last_dst_format;
 
 static int dolby_vision_enable_set(const char *val, const struct kernel_param *kp)
 {
-	int ret = param_set_bool(val, kp);
+	unsigned long flags;
+	bool enable;
+	int ret = kstrtobool(val ? val : "1", &enable);
 
-	if (ret == 0 && !dolby_vision_enable && is_meson_box2()) {
-		const struct vinfo_s *vinfo = get_current_vinfo();
-		if (vinfo && vinfo->vout_device && vinfo->vout_device->fresh_tx_vsif_pkt)
-			vinfo->vout_device->fresh_tx_vsif_pkt(EOTF_T_NULL, 0, NULL, true);
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&dv_output_lock, flags);
+	WRITE_ONCE(dolby_vision_enable, enable);
+	if (!enable && is_meson_box2()) {
+		if (!dolby_vision_on)
+			dv_exit_dovi_transport(get_current_vinfo());
+		dv_enable_locked(0);
 
 		amvecm_invalidate_cur_signal_type();
 		amvecm_invalidate_output_format();
-
-		dv_std_ycc_hardware_off();
-		if (dolby_vision_on) {
-			VSYNC_WR_DV_REG_BITS(DOLBY_PATH_CTRL,
-				(1 << 2) | (1 << 1) | (1 << 0), 0, 3);
-			VSYNC_WR_DV_REG_BITS(VPP_DOLBY_CTRL, 0, 3, 1);
-			VSYNC_WR_DV_REG(DOLBY_CORE1_CLKGATE_CTRL, 0x55555455);
-			dv_mem_power_off(VPU_DOLBY1A);
-			dv_mem_power_off(VPU_PRIME_DOLBY_RAM);
-			VSYNC_WR_DV_REG(DOLBY_CORE2A_CLKGATE_CTRL, 0x55555555);
-			dv_mem_power_off(VPU_DOLBY2);
-			VSYNC_WR_DV_REG(DOLBY_CORE3_CLKGATE_CTRL, 0x55555555);
-			dv_mem_power_off(VPU_DOLBY_CORE3);
-
-			dv_box2_restore_output_precision();
-			enable_rgb_to_yuv_matrix_for_dvll(0, NULL, 12);
-		}
-
-		dolby_vision_on = false;
-		dolby_vision_wait_on = false;
-		dolby_vision_on_in_uboot = false;
-		dolby_vision_core1_on = false;
-
-		if (debug_dolby & 2)
-			pr_dolby_dbg("dolby_vision_enable=N: wire HDR clear + amvecm cache invalidate + DV cores disengage + on-flags reset\n");
 	}
 
-	if (ret == 0 && dolby_vision_enable && !dolby_vision_on && is_meson_box2()) {
+	if (enable && !dolby_vision_on && is_meson_box2()) {
 		last_dst_format = FORMAT_HDR10;
 		if (debug_dolby & 2)
 			pr_dolby_dbg("dolby_vision_enable=Y: seed last_dst_format=HDR10 so first DV frame fires HDR-clear if dst_format==SDR\n");
 	}
-
-	return ret;
+	spin_unlock_irqrestore(&dv_output_lock, flags);
+	return 0;
 }
 
 static int notify_vd_signal_to_amvideo(struct vd_signal_info_s *vd_signal);
 
 static int dolby_vision_vsif_hold_set(const char *val, const struct kernel_param *kp)
 {
-	int ret = param_set_bool(val, kp);
+	unsigned long flags;
+	bool hold, notify = false;
+	int ret = kstrtobool(val ? val : "1", &hold);
 
-	if (ret == 0 && !dolby_vision_vsif_hold && vsif_hold_active) {
-		const struct vinfo_s *vinfo = get_current_vinfo();
-		struct vd_signal_info_s vd_signal;
-
-		if (vinfo && vinfo->vout_device && vinfo->vout_device->fresh_tx_vsif_pkt)
-			vinfo->vout_device->fresh_tx_vsif_pkt(0, 0, NULL, true);
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&dv_output_lock, flags);
+	WRITE_ONCE(dolby_vision_vsif_hold, hold);
+	if (!hold && vsif_hold_active && dv_exit_dovi_transport(get_current_vinfo())) {
 		last_dst_format = FORMAT_SDR;
-		vd_signal.signal_type = SIGNAL_SDR;
-		notify_vd_signal_to_amvideo(&vd_signal);
 		vsif_hold_active = false;
+		notify = true;
+	}
+	spin_unlock_irqrestore(&dv_output_lock, flags);
+	if (notify) {
+		struct vd_signal_info_s vd_signal = { .signal_type = SIGNAL_SDR };
+
+		notify_vd_signal_to_amvideo(&vd_signal);
 		if (debug_dolby & 2)
 			pr_dolby_dbg("vsif_hold released with swallow active: deferred SDR teardown sent\n");
 	}
 
-	return ret;
+	return 0;
 }
 
 static unsigned int amdolby_vision_poll(struct file *file, poll_table *wait)
@@ -3281,14 +3345,19 @@ static u32 dv_cp_gen;
 struct dv_cp_frame {
 	struct dv_color_profile_req req;
 	u32 gen;
+	u32 output_generation;
+	unsigned int output_mode;
+	bool new_blob;
 	bool sdr;
 	bool hdr;
 };
 static struct dv_cp_frame new_cp_frame, cur_cp_frame, submitted_cp_frame;
+static struct dv_cp_frame core2_cp_frame;
 static bool dv_cp_wcg_matrix;
 static bool last_sdr_wcg_bt2020;
 static u32 last_post_mtx_regs[8];
 static bool last_post_mtx_valid;
+static bool last_post_mtx_route;
 static u32 last_written_dm3[26];
 static bool last_written_dm3_valid;
 
@@ -3568,8 +3637,10 @@ static int dolby_core3_set
   /* RGB diagnostic uses the HDR core mode but bypasses RGB-to-YUV. */
   if (is_meson_box2() && new_dovi_setting.diagnostic_enable)
     post_matrix = false;
+  dv_core_output_post_matrix = post_matrix;
 
-  if (dolby_vision_on && (last_dolby_vision_ll_policy != dolby_vision_ll_policy ||
+  if (dolby_vision_on && (last_post_mtx_route != post_matrix ||
+                          last_dolby_vision_ll_policy != dolby_vision_ll_policy ||
                           new_dovi_setting.mode_changed ||
                           new_dovi_setting.vsvdb_changed ||
                           (is_meson_box2() &&
@@ -3578,6 +3649,7 @@ static int dolby_core3_set
                           pps_state)) {
 
     last_dolby_vision_ll_policy = dolby_vision_ll_policy;
+    last_post_mtx_route = post_matrix;
     new_dovi_setting.vsvdb_changed = 0;
     new_dovi_setting.mode_changed = 0;
 
@@ -3676,6 +3748,7 @@ static int dolby_core3_set
   /*   04- SDR, RGB 8 bit 444 Gamma*/
   if (!amdv_multi_dv_mode && (xbmc_dv_vp != 0) && (xbmc_dv_vp_tm > 4))
   {
+    dv_core_output_register_mode = 0;
     VSYNC_WR_DV_REG(DOLBY_CORE3_REG_START + 1, 0x00);
     VSYNC_WR_DV_REG(DOLBY_CORE3_REG_START + 1, 0x00);
   }
@@ -3695,6 +3768,7 @@ static int dolby_core3_set
          cur_dv_mode == DOLBY_VISION_OUTPUT_MODE_IPT))
       core3_out_mode = DOLBY_CORE3_OUT_MODE_YCC_TUNNEL;
 
+    dv_core_output_register_mode = core3_out_mode & 7;
     VSYNC_WR_DV_REG(DOLBY_CORE3_REG_START + 1, core3_out_mode);
     VSYNC_WR_DV_REG(DOLBY_CORE3_REG_START + 1, core3_out_mode);
   }
@@ -4578,6 +4652,19 @@ static bool dv_l1_new_setting_valid_locked(void)
 	return true;
 }
 
+static bool dv_core2_reuse_lut(bool transition, u32 update_flags)
+{
+	if (transition)
+		stb_core2_const_flag = false;
+	else if (update_flags != CP_FLAG_CHANGE_ALL) {
+		if (update_flags & CP_FLAG_CHANGE_TC2)
+			stb_core2_const_flag = false;
+		else if (update_flags & CP_FLAG_CONST_TC2)
+			stb_core2_const_flag = true;
+	}
+	return stb_core2_const_flag;
+}
+
 static bool apply_stb_core_settings
   (int enable,
    unsigned int mask,
@@ -4586,14 +4673,13 @@ static bool apply_stb_core_settings
    u8 pps_state,
    bool publish)
 {
-  unsigned long l1_flags;
+  unsigned long output_flags;
   const struct vinfo_s *vinfo = get_current_vinfo();
   u32 h_size = (frame_size >> 16) & 0xffff;
   u32 v_size = frame_size & 0xffff;
   u32 graphics_w = osd_graphic_width;
   u32 graphics_h = osd_graphic_height;
   u32 update_bk = stb_core_setting_update_flag;
-  static u32 update_flag_more;
   int mute_type;
   struct dv_std_ycc_submission ycc;
   struct dv_std_ipt_submission ipt;
@@ -4601,14 +4687,20 @@ static bool apply_stb_core_settings
   u32 *dm2 = (u32 *)&new_dovi_setting.dm_reg2;
   u32 *dm3 = (u32 *)&new_dovi_setting.dm_reg3;
   struct md_reg_ipcore3 *md3 = &new_dovi_setting.md_reg3;
-  bool force_dm, programming_allowed;
+  bool force_dm, programming_allowed, core2_transition;
 
   /* Serialize session invalidation with ALL hardware core commits so a stale or
    * aborted synthesized RPU can never be programmed into Core 1/2/3 via any path
    * (main toggle, force_set_lut, mute/ll_policy refresh, or fake-frame refresh). */
-  spin_lock_irqsave(&dv_l1_cache_lock, l1_flags);
-  if (!dv_l1_new_setting_valid_locked()) {
-    spin_unlock_irqrestore(&dv_l1_cache_lock, l1_flags);
+  spin_lock_irqsave(&dv_output_lock, output_flags);
+  spin_lock(&dv_l1_cache_lock);
+  if (!dolby_vision_enable || ((mask & 4) && !vinfo) ||
+      !dv_l1_new_setting_valid_locked() ||
+      (dolby_vision_mode != DOLBY_VISION_OUTPUT_MODE_BYPASS &&
+       (new_cp_frame.output_generation != dv_output_generation ||
+        new_cp_frame.output_mode != dolby_vision_mode))) {
+    spin_unlock(&dv_l1_cache_lock);
+    spin_unlock_irqrestore(&dv_output_lock, output_flags);
     return false;
   }
 
@@ -4623,7 +4715,8 @@ static bool apply_stb_core_settings
     dv_std_ycc_reason = "no_output";
     dv_std_ipt_reason = "no_output";
     spin_unlock_irqrestore(&dv_std_ycc_lock, flags);
-    spin_unlock_irqrestore(&dv_l1_cache_lock, l1_flags);
+    spin_unlock(&dv_l1_cache_lock);
+    spin_unlock_irqrestore(&dv_output_lock, output_flags);
     return false;
   }
 
@@ -4653,10 +4746,13 @@ static bool apply_stb_core_settings
   programming_allowed = !(dolby_vision_on &&
     (dolby_vision_flags & FLAG_DISABE_CORE_SETTING));
 
-  if (stb_core_setting_update_flag != update_flag_more && (debug_dolby & 2))
-    pr_dolby_dbg("%s update setting again %x->%x\n", __func__, stb_core_setting_update_flag, update_flag_more);
-
-  stb_core_setting_update_flag |= update_flag_more;
+  core2_transition = (mask & 2) && programming_allowed &&
+    (!core2_cp_frame.output_generation ||
+     new_cp_frame.output_mode != core2_cp_frame.output_mode ||
+     new_cp_frame.new_blob != core2_cp_frame.new_blob ||
+     new_cp_frame.sdr != core2_cp_frame.sdr || new_cp_frame.hdr != core2_cp_frame.hdr);
+  if (!core2_transition)
+    stb_core_setting_update_flag |= stb_core_previous_update_flags;
 
   if (is_dolby_vision_stb_mode() && (dolby_vision_flags & FLAG_CERTIFICAION)) {
     graphics_w = dv_cert_graphic_width;
@@ -4698,15 +4794,11 @@ static bool apply_stb_core_settings
   }
 
   if (mask & 2) {  // Core 2
-    if (update_bk != CP_FLAG_CHANGE_ALL) {
-      if (update_bk & CP_FLAG_CONST_TC2)
-        stb_core2_const_flag = true;
-      else if (update_bk & CP_FLAG_CHANGE_TC2)
-        stb_core2_const_flag = false;
-    }
     /* revert the core2 lut as last corret one when const case */
-    if (stb_core2_const_flag)
+    if (dv_core2_reuse_lut(core2_transition, update_bk))
       memcpy(&new_dovi_setting.dm_lut2, &dovi_setting.dm_lut2, sizeof(struct dm_lut_ipcore));
+    if (core2_transition)
+      force_set_lut = true;
 
     /* Preserve the exact current native PQ/G2L block; only the four curve
      * tables come from the private YCC black-level affine generator.
@@ -4744,6 +4836,8 @@ static bool apply_stb_core_settings
           (ycc.active && ycc.cvm_active) ? &dv_std_ycc_cvm_uploads : NULL,
           ycc.changed || ipt.changed,
           want_core2_srgb);
+      if (programming_allowed)
+        core2_cp_frame = new_cp_frame;
     }
   }
 
@@ -4791,12 +4885,18 @@ static bool apply_stb_core_settings
   dv_std_direct_finish(&ycc, &ipt, mask, programming_allowed);
 
   stb_core_setting_update_flag = 0;
-  update_flag_more = update_bk;
+  stb_core_previous_update_flags = core2_transition ? 0 : update_bk;
   if (publish) {
     memcpy(&dovi_setting, &new_dovi_setting, sizeof(dovi_setting));
+    cur_cp_frame = new_cp_frame;
+    if ((mask & 4) && programming_allowed) {
+      dv_core_output_generation = cur_cp_frame.output_generation;
+      dv_core_output_mode = cur_cp_frame.output_mode;
+    }
     WRITE_ONCE(dv_l1_applied_setting_from_synth, dv_l1_pending_setting_id.is_synth);
   }
-  spin_unlock_irqrestore(&dv_l1_cache_lock, l1_flags);
+  spin_unlock(&dv_l1_cache_lock);
+  spin_unlock_irqrestore(&dv_output_lock, output_flags);
   return true;
 }
 
@@ -4992,7 +5092,7 @@ static inline void destroy_context(void)
 static u32 viu_misc_ctrl_backup;
 static u32 vpp_matrix_backup;
 static u32 vpp_dummy1_backup;
-void enable_dolby_vision(int enable)
+static void dv_enable_locked(int enable)
 {
 	bool core1 = (dolby_vision_mask & 1) && dovi_setting_video_flag;
 	bool core2 = (dolby_vision_mask & 2);
@@ -5005,6 +5105,10 @@ void enable_dolby_vision(int enable)
 
 	if (enable) {
 		if (!dolby_vision_on) {
+			const struct vinfo_s *vinfo = get_current_vinfo();
+
+			if (vinfo && vinfo->vout_device && vinfo->vout_device->fresh_tx_hdr10plus_pkt)
+				vinfo->vout_device->fresh_tx_hdr10plus_pkt(0, NULL);
 
 			dolby_vision_wait_on = true;
 			dolby_ctrl_backup = VSYNC_RD_DV_REG(VPP_DOLBY_CTRL);
@@ -5116,6 +5220,7 @@ void enable_dolby_vision(int enable)
 					VSYNC_WR_DV_REG_BITS(VPP_DOLBY_CTRL, 1, 1, 2);  // enable wm tp vks - bypass gainoff to vks
 					VSYNC_WR_DV_REG_BITS(VPP_DOLBY_CTRL, 3, 6, 2);  // post matrix
 					enable_rgb_to_yuv_matrix_for_dvll(1, &reg[18], 12);
+					last_post_mtx_route = true;
 				} else if (dolby_vision_mode == DOLBY_VISION_OUTPUT_MODE_HDR10 ||
 					   dolby_vision_mode == DOLBY_VISION_OUTPUT_MODE_SDR10 ||
 					   dolby_vision_mode == DOLBY_VISION_OUTPUT_MODE_SDR8) {
@@ -5126,10 +5231,12 @@ void enable_dolby_vision(int enable)
 					enable_rgb_to_yuv_matrix_for_dvll(1, (u32 *)post_regs, 12);
 					memcpy(last_post_mtx_regs, post_regs, 32);
 					last_post_mtx_valid = true;
+					last_post_mtx_route = true;
 				} else {
 					VSYNC_WR_DV_REG_BITS(VPP_DOLBY_CTRL, 0, 6, 2);
 					enable_rgb_to_yuv_matrix_for_dvll(0, NULL, 12);
 					last_post_mtx_valid = false;
+					last_post_mtx_route = false;
 				}
 
 
@@ -5237,6 +5344,7 @@ void enable_dolby_vision(int enable)
 			unsigned long flags;
 
 			last_post_mtx_valid = false;
+			last_post_mtx_route = false;
 			last_written_dm3_valid = false;
 			spin_lock_irqsave(&dv_cp_lock, flags);
 			memset(&new_cp_frame, 0, sizeof(new_cp_frame));
@@ -5299,8 +5407,7 @@ void enable_dolby_vision(int enable)
 
 				{
 					const struct vinfo_s *vinfo = get_current_vinfo();
-					if (vinfo && vinfo->vout_device && vinfo->vout_device->fresh_tx_vsif_pkt)
-						vinfo->vout_device->fresh_tx_vsif_pkt(EOTF_T_NULL, 0, NULL, true);
+					dv_exit_dovi_transport(vinfo);
 					if (READ_ONCE(last_sdr_wcg_bt2020) &&
 					    vinfo && vinfo->vout_device && vinfo->vout_device->fresh_tx_hdr_pkt) {
 						struct master_display_info_s pkt_hdr10;
@@ -5338,11 +5445,16 @@ void enable_dolby_vision(int enable)
 				if (debug_dolby & 2) pr_dolby_dbg("Dolby Vision turn off\n");
 			}
 
-			destroy_context();
+			/* The sysfs fallback also uses this teardown. Blob context is
+			 * reset when the video path next enters control_path. */
+			dv_context_reset_pending = true;
 
 			last_dolby_vision_ll_policy = DOLBY_VISION_LL_DISABLE;
 			stb_core_setting_update_flag = CP_FLAG_CHANGE_ALL;
+			stb_core_previous_update_flags = 0;
 			stb_core2_const_flag = false;
+			core2_cp_frame.output_generation = 0;
+			force_set_lut = false;
 			memset(&dovi_setting, 0, sizeof(dovi_setting));
 			dovi_setting.src_format = FORMAT_SDR;
 			WRITE_ONCE(dv_l1_applied_setting_from_synth, false);
@@ -5386,6 +5498,12 @@ void enable_dolby_vision(int enable)
 		}
 
 		frame_count = 0;
+		if (!++dv_output_generation)
+			dv_output_generation = 1;
+		dv_core_output_generation = 0;
+		dv_packet_output_generation = 0;
+		dv_core_output_mode = -1;
+		vsif_hold_active = false;
 		core1_disp_hsize = 0;
 		core1_disp_vsize = 0;
 		dolby_vision_on = false;
@@ -5410,13 +5528,33 @@ void enable_dolby_vision(int enable)
 
 		if ((debug_dolby & 2) && (dolby_vision_flags & FLAG_TOGGLE_FRAME))
 			pr_dolby_dbg("clear stale TOGGLE_FRAME at DV teardown\n");
-		dolby_vision_flags &= ~FLAG_TOGGLE_FRAME;
+		dolby_vision_flags &= ~(FLAG_TOGGLE_FRAME | FLAG_FORCE_HDMI_PKT);
 
 		if (!is_meson_gxm() && !is_meson_txlx()) {
 			hdr_osd_off();
 			hdr_vd1_off();
 		}
 	}
+}
+
+void enable_dolby_vision(int enable)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dv_output_lock, flags);
+	if (!enable || (dolby_vision_enable && dv_core_output_generation == dv_output_generation))
+		dv_enable_locked(enable);
+	spin_unlock_irqrestore(&dv_output_lock, flags);
+}
+
+static void dv_disable_if_bypass(void)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dv_output_lock, flags);
+	if (dolby_vision_enable && dolby_vision_mode == DOLBY_VISION_OUTPUT_MODE_BYPASS)
+		dv_enable_locked(0);
+	spin_unlock_irqrestore(&dv_output_lock, flags);
 }
 
 /* dolby vision enhanced layer receiver */
@@ -7695,39 +7833,70 @@ static u32 dv_out_target_max_nits(enum signal_format_enum src_format,
 	return dolby_vision_target_max[src_format][dst_format];
 }
 
-static void send_hdmi_pkt
+static int send_hdmi_pkt_locked
 	(enum signal_format_enum src_format,
 	 enum signal_format_enum dst_format,
-	 const struct vinfo_s *vinfo, struct vframe_s *vf)
+	 const struct vinfo_s *vinfo, struct vframe_s *vf, bool *packet_sent)
 {
 	unsigned long vsvdb_flags;
 	struct hdr10_infoframe *p_hdr;
 	int i;
 	static int sdr_transition_delay;
-	struct vd_signal_info_s vd_signal;
+	struct vout_device_s *vdev = vinfo ? vinfo->vout_device : NULL;
+	bool force_sdr = dst_format == FORMAT_SDR &&
+		dolby_vision_policy == DOLBY_VISION_FORCE_OUTPUT_MODE &&
+		dv_is_sdr_core_mode(dolby_vision_mode);
+	int signal = -1;
 
 	if (dst_format == FORMAT_DOVI &&
 	    !dolby_vision_on &&
 	    dolby_vision_target_mode == DOLBY_VISION_OUTPUT_MODE_BYPASS &&
 	    dolby_vision_status == BYPASS_PROCESS) {
 		dolby_vision_flags &= ~FLAG_FORCE_HDMI_PKT;
-		return;
+		return -1;
 	}
 
 	if ((debug_dolby & 0x100))
 		pr_dolby_dbg("[%s]src_format %d, dst %d, last %d:\n",
 		             __func__, src_format, dst_format, last_dst_format);
 
-	if (dst_format == FORMAT_HDR10) {
+	/* A deliberate output change must not inherit a source-gap VSIF hold.
+	 * Verify TX accepted the clear before publishing any non-DV metadata.
+	 */
+	if ((dst_format == FORMAT_HDR10 || force_sdr) &&
+	    (last_dst_format == FORMAT_DOVI || (vdev && vdev->dv_transport_cleared &&
+					      !vdev->dv_transport_cleared())) &&
+	    !dv_exit_dovi_transport(vinfo))
+		return -1;
+
+	if (force_sdr) {
+		bool wcg = cur_cp_frame.sdr && READ_ONCE(dv_cp_wcg_matrix);
+
+		if (!vdev || !vdev->fresh_tx_hdr_pkt)
+			return -1;
+		if (last_dst_format != FORMAT_SDR || wcg != READ_ONCE(last_sdr_wcg_bt2020) ||
+		    dv_packet_output_generation != dv_output_generation ||
+		    (dolby_vision_flags & FLAG_FORCE_HDMI_PKT)) {
+			struct master_display_info_s pkt = {0};
+
+			pkt.features = (1 << 29) | (5 << 26) | (1 << 24) |
+				       ((wcg ? C_BT2020 : C_BT709) << 16) |
+				       (T_BT709 << 8) | (wcg ? 9 : 1);
+			vdev->fresh_tx_hdr_pkt(&pkt);
+			WRITE_ONCE(last_sdr_wcg_bt2020, wcg);
+			*packet_sent = true;
+		}
+		sdr_transition_delay = 0;
+		vsif_hold_active = false;
+		last_dst_format = FORMAT_SDR;
+		signal = SIGNAL_SDR;
+	} else if (dst_format == FORMAT_HDR10) {
 		struct master_display_info_s pkt_hdr10;
 
 		memset(&pkt_hdr10, 0, sizeof(pkt_hdr10));
 		sdr_transition_delay = 0;
 		vsif_hold_active = false;
 		WRITE_ONCE(last_sdr_wcg_bt2020, false);
-		if (last_dst_format == FORMAT_DOVI &&
-		    vinfo && vinfo->vout_device && vinfo->vout_device->fresh_tx_vsif_pkt)
-			vinfo->vout_device->fresh_tx_vsif_pkt(0, 0, NULL, true);
 		if (cur_cp_frame.hdr) {
 			spin_lock_irqsave(&vsvdb_lock, vsvdb_flags);
 			if (xbmc_dv_hdr10_for_dv_ll_inject_num < 24 || !hdr10_data.features)
@@ -7780,8 +7949,10 @@ static void send_hdmi_pkt
 			}
 		}
 
-		if (vinfo && vinfo->vout_device && vinfo->vout_device->fresh_tx_hdr_pkt)
-			vinfo->vout_device->fresh_tx_hdr_pkt(&pkt_hdr10);
+		if (vdev && vdev->fresh_tx_hdr_pkt) {
+			vdev->fresh_tx_hdr_pkt(&pkt_hdr10);
+			*packet_sent = true;
+		}
 #ifdef HDMI_SEND_ALL_PKT
 		if (vinfo && vinfo->vout_device && vinfo->vout_device->fresh_tx_vsif_pkt)
 			vinfo->vout_device->fresh_tx_vsif_pkt(0, 0, NULL, true);
@@ -7790,8 +7961,7 @@ static void send_hdmi_pkt
 			pr_dolby_dbg("send hdmi pkt: HDR10\n");
 
 		last_dst_format = dst_format;
-		vd_signal.signal_type = SIGNAL_HDR10;
-		notify_vd_signal_to_amvideo(&vd_signal);
+		signal = SIGNAL_HDR10;
 		if (debug_dolby & 8) {
 			pr_dolby_dbg("Info frame for hdr10:\n");
 			for (i = 0; i < 3; i++)
@@ -7886,14 +8056,14 @@ static void send_hdmi_pkt
 		pkt_hdr10 = hdr10_data;
 		spin_unlock_irqrestore(&vsvdb_lock, vsvdb_flags);
 
-		if (vinfo && vinfo->vout_device &&
-		    vinfo->vout_device->fresh_tx_hdr_pkt)
-			vinfo->vout_device->fresh_tx_hdr_pkt(&pkt_hdr10);
+		if (vdev && vdev->fresh_tx_hdr_pkt) {
+			vdev->fresh_tx_hdr_pkt(&pkt_hdr10);
+			*packet_sent = true;
+		}
 
 		last_dst_format = dst_format;
 		WRITE_ONCE(last_sdr_wcg_bt2020, false);
-		vd_signal.signal_type = SIGNAL_HDR10;
-		notify_vd_signal_to_amvideo(&vd_signal);
+		signal = SIGNAL_HDR10;
 
 	} else if (dst_format == FORMAT_DOVI) {
 
@@ -7942,6 +8112,7 @@ static void send_hdmi_pkt
 				                      ? RGB_8BIT
 				                      : YUV422_BIT12,
 				                    &vsif, false);
+			*packet_sent = true;
 		}
 
 		if (last_dst_format != FORMAT_DOVI || (dolby_vision_flags & FLAG_FORCE_HDMI_PKT))
@@ -7949,8 +8120,7 @@ static void send_hdmi_pkt
 
 		last_dst_format = dst_format;
 		vsif_hold_active = false;
-		vd_signal.signal_type = SIGNAL_DOVI;
-		notify_vd_signal_to_amvideo(&vd_signal);
+		signal = SIGNAL_DOVI;
 
 	} else if (last_dst_format != dst_format) {
 		if (last_dst_format == FORMAT_HDR10) {
@@ -7987,7 +8157,7 @@ static void send_hdmi_pkt
 				sdr_transition_delay = 0;
 				if (dolby_vision_flags & FLAG_FORCE_HDMI_PKT)
 					dolby_vision_flags &= ~FLAG_FORCE_HDMI_PKT;
-				return;
+				return -1;
 			}
 
 			if (vinfo && vinfo->vout_device && vinfo->vout_device->fresh_tx_vsif_pkt) {
@@ -8018,11 +8188,10 @@ static void send_hdmi_pkt
 				}
 			}
 		}
-		vd_signal.signal_type = SIGNAL_SDR;
-		notify_vd_signal_to_amvideo(&vd_signal);
+		signal = SIGNAL_SDR;
 	}
 
-	if (dst_format == FORMAT_SDR && last_dst_format == FORMAT_SDR) {
+	if (!force_sdr && dst_format == FORMAT_SDR && last_dst_format == FORMAT_SDR) {
 		bool want_wcg = cur_cp_frame.sdr && READ_ONCE(dv_cp_wcg_matrix);
 		bool was_wcg = READ_ONCE(last_sdr_wcg_bt2020);
 
@@ -8048,6 +8217,36 @@ static void send_hdmi_pkt
 	}
 
 	if (dolby_vision_flags & FLAG_FORCE_HDMI_PKT) dolby_vision_flags &= ~FLAG_FORCE_HDMI_PKT;
+	return signal;
+}
+
+static void send_hdmi_pkt(enum signal_format_enum src_format,
+			  enum signal_format_enum dst_format,
+			  const struct vinfo_s *vinfo, struct vframe_s *vf)
+{
+	struct vout_device_s *vdev = vinfo ? vinfo->vout_device : NULL;
+	unsigned long flags;
+	bool packet_sent = false;
+	int signal = -1;
+
+	spin_lock_irqsave(&dv_output_lock, flags);
+	if (dolby_vision_enable &&
+	    (dolby_vision_mode == DOLBY_VISION_OUTPUT_MODE_BYPASS ||
+	     (dv_core_output_generation == dv_output_generation &&
+	      dv_core_output_mode == dolby_vision_mode &&
+	      dst_format == dovi_setting.dst_format))) {
+		signal = send_hdmi_pkt_locked(src_format, dst_format, vinfo, vf, &packet_sent);
+		if (packet_sent && dolby_vision_mode != DOLBY_VISION_OUTPUT_MODE_BYPASS &&
+		    (dst_format == FORMAT_DOVI || !vdev || !vdev->dv_transport_cleared ||
+		     vdev->dv_transport_cleared()))
+			dv_packet_output_generation = dv_output_generation;
+	}
+	spin_unlock_irqrestore(&dv_output_lock, flags);
+	if (signal >= 0) {
+		struct vd_signal_info_s vd_signal = { .signal_type = signal };
+
+		notify_vd_signal_to_amvideo(&vd_signal);
+	}
 }
 
 static void send_hdmi_pkt_ahead
@@ -8056,6 +8255,7 @@ static void send_hdmi_pkt_ahead
 {
 	bool dovi_ll_enable = false;
 	bool diagnostic_enable = false;
+	unsigned long flags;
 
 	if (!dolby_vision_on &&
 	    dolby_vision_target_mode == DOLBY_VISION_OUTPUT_MODE_BYPASS &&
@@ -8083,7 +8283,10 @@ static void send_hdmi_pkt_ahead
 		vsif.vers.ver2.auxiliary_runversion = 0;
 		vsif.vers.ver2.auxiliary_debug0 = 0;
 
-		if (vinfo && vinfo->vout_device &&
+		spin_lock_irqsave(&dv_output_lock, flags);
+		if (dolby_vision_enable &&
+		    (dolby_vision_policy != DOLBY_VISION_FORCE_OUTPUT_MODE ||
+		     dv_is_ipt_mode(dolby_vision_mode)) && vinfo && vinfo->vout_device &&
 			vinfo->vout_device->fresh_tx_vsif_pkt)
 		{
 			if (dovi_ll_enable)
@@ -8103,6 +8306,7 @@ static void send_hdmi_pkt_ahead
 				                      : YUV422_BIT12,
 				                    &vsif, false);
 		}
+		spin_unlock_irqrestore(&dv_output_lock, flags);
 		if (debug_dolby & 2) pr_dolby_dbg("send_hdmi_pkt ahead: %s\n", dovi_ll_enable ? "DV-LL" : "DV-Std");
 	}
 }
@@ -8205,6 +8409,8 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 	u32 l1_lookup_seq = 0;
 	struct dv_hdr10_l1_frame_stats l1_stats;
 	struct dv_cp_frame profile = {};
+	unsigned long output_flags;
+	bool reset_context;
 	bool route_changed;
 	int total_md_size = 0;
 	int total_comp_size = 0;
@@ -8243,6 +8449,12 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 
 	if (!dolby_vision_enable || !module_installed)
 		return -1;
+	spin_lock_irqsave(&dv_output_lock, output_flags);
+	reset_context = dv_context_reset_pending;
+	dv_context_reset_pending = false;
+	spin_unlock_irqrestore(&dv_output_lock, output_flags);
+	if (reset_context)
+		destroy_context();
 
 	if (dv_provider_changed) {
 		dv_std_ycc_invalidate_source();
@@ -8623,6 +8835,11 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 		last_current_format = check_format;
 	}
 
+	spin_lock_irqsave(&dv_output_lock, output_flags);
+	if (!dolby_vision_enable) {
+		spin_unlock_irqrestore(&dv_output_lock, output_flags);
+		return -1;
+	}
 	current_mode = dolby_vision_mode;
 
 	if (dolby_vision_policy_process(&current_mode, check_format, vf))
@@ -8673,20 +8890,23 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 		new_dovi_setting.video_height = 0;
 		new_dovi_setting.mode_changed = 0;
 		dolby_vision_wait_on = false;
+		spin_unlock_irqrestore(&dv_output_lock, output_flags);
 		if (get_hdr_module_status(VD1_PATH) == HDR_MODULE_BYPASS) return 1;
 		return -1;
 	}
+	/* Tie the algorithm result to the exact output request it computes. */
+	profile.output_generation = dv_output_generation;
+	profile.output_mode = dolby_vision_mode;
+	spin_unlock_irqrestore(&dv_output_lock, output_flags);
 
 	if (!p_funcs_stb) return -1;
 
 	/* update input mode for HDMI in STB core */
 	if (is_meson_tm2_stbmode()) dolby_vision_run_mode_delay = 0;
 
-	/* check dst format */
-	if (dolby_vision_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL ||
-	    dolby_vision_mode == DOLBY_VISION_OUTPUT_MODE_IPT)
+	if (dv_is_ipt_mode(profile.output_mode))
 		dst_format = FORMAT_DOVI;
-	else if (dolby_vision_mode == DOLBY_VISION_OUTPUT_MODE_HDR10)
+	else if (profile.output_mode == DOLBY_VISION_OUTPUT_MODE_HDR10)
 		dst_format = FORMAT_HDR10;
 	else
 		dst_format = FORMAT_SDR;
@@ -8786,6 +9006,9 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 		custom_sdr_dovi5 = false;
 		custom_hdr_dovi5 = false;
 	}
+	profile.new_blob = amdv_multi_dv_mode;
+	/* The pending buffer is also used as scratch by control_path. */
+	WRITE_ONCE(new_cp_frame.output_generation, 0);
 	if (hdr10_synth_want) {
 		unsigned long l1_flags;
 		int synth_next_id = 0;
@@ -9547,7 +9770,6 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 		}
 		profile.sdr = custom_sdr_dovi5;
 		profile.hdr = custom_hdr_dovi5;
-		new_cp_frame = profile;
 
 		if (debug_dolby & 0x100)
 			pr_dolby_dbg("ll_enable=%d,diagnostic=%d,ll_policy=%d\n",
@@ -9593,6 +9815,14 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 		new_dovi_setting.video_width = w;
 		new_dovi_setting.video_height = h;
 		dovi_setting_video_flag = video_frame;
+		spin_lock_irqsave(&dv_output_lock, output_flags);
+		if (!dolby_vision_enable || profile.output_generation != dv_output_generation ||
+		    profile.output_mode != dolby_vision_mode) {
+			spin_unlock_irqrestore(&dv_output_lock, output_flags);
+			return -1;
+		}
+		new_cp_frame = profile;
+		spin_unlock_irqrestore(&dv_output_lock, output_flags);
 		dv_std_ycc_latch_source(vf, ycc_parse_epoch,
 			use_md_buf, md_size_use,
 			src_format == FORMAT_DOVI && dst_format == FORMAT_DOVI);
@@ -9980,7 +10210,6 @@ int dolby_vision_process(struct vframe_s *vf,
 	int sink_changed = 0;
 	int format_changed = 0;
 	u8 core_mask = 0x7;
-	struct vout_device_s *p_vout = NULL;
 
 	if (!is_meson_box() && !is_meson_txlx() && !is_meson_tm2())
 		return -1;
@@ -10090,7 +10319,10 @@ int dolby_vision_process(struct vframe_s *vf,
 		if (debug_dolby & 2) pr_dolby_dbg("VD1 video on, video_status 1\n");
 	}
 
-	if (dolby_vision_mode != dolby_vision_target_mode) format_changed = 1;
+	if (dolby_vision_mode != dolby_vision_target_mode ||
+	    (dolby_vision_mode != DOLBY_VISION_OUTPUT_MODE_BYPASS &&
+	     READ_ONCE(dv_core_output_generation) != READ_ONCE(dv_output_generation)))
+		format_changed = 1;
 
 	graphic_status = is_graphic_changed();
 
@@ -10197,19 +10429,19 @@ int dolby_vision_process(struct vframe_s *vf,
 				if (vf && is_hdr10plus_frame(vf)) { // disable dolby immediately
 					if (debug_dolby & 2) pr_dolby_dbg("Dolby bypass: HDR10+: Switched to SDR first\n");
 					send_hdmi_pkt(FORMAT_HDR10PLUS, FORMAT_SDR, vinfo, vf);
-					enable_dolby_vision(0);
+					dv_disable_if_bypass();
 				} else if (vf && is_hlg_frame(vf)) { // disable dolby immediately
 					if (debug_dolby & 2) pr_dolby_dbg("Dolby bypass: HLG: Switched to SDR first\n");
 					send_hdmi_pkt(FORMAT_HLG, FORMAT_SDR, vinfo, vf);
-					enable_dolby_vision(0);
+					dv_disable_if_bypass();
 				} else if (vf && is_cuva_frame(vf)) { // disable dolby immediately
 					if (debug_dolby & 2) pr_dolby_dbg("Dolby bypass: cuva: Switched to SDR first\n");
 					send_hdmi_pkt(FORMAT_CUVA, FORMAT_SDR, vinfo, vf);
-					enable_dolby_vision(0);
+					dv_disable_if_bypass();
 				} else if (last_dst_format != FORMAT_DOVI) { // disable dolby immediately: non-dovi always hdr to adaptive
 					if (debug_dolby & 2) pr_dolby_dbg("Dolby bypass: Switched %d to SDR\n", last_dst_format);
 					send_hdmi_pkt(dolby_vision_src_format, FORMAT_SDR, vinfo, vf);
-					enable_dolby_vision(0);
+					dv_disable_if_bypass();
 				} else {
 					// disable dolby after sdr delay:
 					// dovi always hdr to adaptive or dovi
@@ -10231,14 +10463,14 @@ int dolby_vision_process(struct vframe_s *vf,
 
 					if (sdr_delay >= MAX_TRANSITION_DELAY) {
 						if (debug_dolby & 2) pr_dolby_dbg("Dolby bypass: Done - Switched to SDR\n");
-						enable_dolby_vision(0);
+						dv_disable_if_bypass();
 						sdr_delay = 0;
 					} else {
 						sdr_delay++;
 					}
 				}
 			} else {
-				enable_dolby_vision(0);
+				dv_disable_if_bypass();
 			}
 		}
 
@@ -10316,7 +10548,6 @@ int dolby_vision_process(struct vframe_s *vf,
 				return 0;
 			}
 
-			cur_cp_frame = new_cp_frame;
 			dv_std_ycc_commit_source();
 
 			if (core1_disp_hsize != dovi_setting.video_width ||
@@ -10335,13 +10566,6 @@ int dolby_vision_process(struct vframe_s *vf,
 
 			if (dovi_setting_video_flag && dolby_vision_on_count == 0)
 				pr_dolby_dbg("first frame reset %d\n", reset_flag);
-
-			/* clr hdr+ pkt when enable dv */
-			if (!dolby_vision_on && vinfo && vinfo->vout_device) {
-				p_vout = vinfo->vout_device;
-				if (p_vout->fresh_tx_hdr10plus_pkt)
-					p_vout->fresh_tx_hdr10plus_pkt(0, NULL);
-			}
 
 			enable_dolby_vision(1);
 			bypass_pps_path(pps_state);
@@ -10420,6 +10644,12 @@ int dolby_vision_process(struct vframe_s *vf,
 			}
 		}
 	}
+	/* A TX modeset can reject the first VSIF clear while it is not ready. */
+	if (vinfo && dolby_vision_policy == DOLBY_VISION_FORCE_OUTPUT_MODE &&
+	    (dv_is_sdr_core_mode(dolby_vision_mode) ||
+	     dolby_vision_mode == DOLBY_VISION_OUTPUT_MODE_HDR10) &&
+	    READ_ONCE(dv_packet_output_generation) != READ_ONCE(dv_output_generation))
+		send_hdmi_pkt(dovi_setting.src_format, dovi_setting.dst_format, vinfo, vf);
 
 	if (dolby_vision_core1_on) {
 		if (dolby_vision_on_count <= dolby_vision_run_mode_delay + 1) dolby_vision_on_count++;

@@ -322,6 +322,8 @@ struct vout_device_s {
 	void (*fresh_tx_cuva_hdr_vs_emds)(struct cuva_hdr_vs_emds_para *data);
 	void (*fresh_tx_emp_pkt)(unsigned char *data, unsigned int type,
 		unsigned int size);
+	/* Reports whether the ready transmitter has released Dolby transport. */
+	bool (*dv_transport_cleared)(void);
 };
 
 int send_emp(enum eotf_type type,
