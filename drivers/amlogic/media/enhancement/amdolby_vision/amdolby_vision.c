@@ -2534,10 +2534,10 @@ static void adjust_vpotch(void)
       if (vinfo->sync_duration_den)
         sync_duration_num = vinfo->sync_duration_num / vinfo->sync_duration_den;
 
-        if (debug_dolby & 0x100)
-            pr_dolby_dbg("vinfo %d %d %d %d %d %d\n",
-                 vinfo->width, vinfo->height, vinfo->field_height,
-                 vinfo->sync_duration_num, vinfo->sync_duration_den, sync_duration_num);
+      if (debug_dolby & 0x100)
+        pr_dolby_dbg("vinfo %d %d %d %d %d %d\n",
+             vinfo->width, vinfo->height, vinfo->field_height,
+             vinfo->sync_duration_num, vinfo->sync_duration_den, sync_duration_num);
 
       if (vinfo->width < 1280 && vinfo->height < 720 && vinfo->field_height < 720)
         g_vpotch = 0x60;
@@ -4015,6 +4015,22 @@ static inline void source_meta_copy(
   u16 src_width,
   u16 vd1_w)
 {
+  size_t reversed_meta_size;
+  size_t combo_meta_size = ETSI_META_OFFSET;
+  unsigned char *combo_index;
+  unsigned char *orig_index;
+  const unsigned char *orig_end_index;
+  size_t pack_capacity;
+  size_t remaining_space;
+  size_t remaining_input;
+  uint8_t num_levels = 0;
+  uint8_t level = 0;
+  bool level_1_done = false;
+  bool level_5_done = false;
+  bool level_8_done = false;
+  size_t level_size_prev = 0;
+  bool allow_level_5_source;
+
   if (!orig_meta_buffer || !core_meta)
   {
     pr_err("source_meta_copy: Invalid input parameters (null pointers)\n");
@@ -4029,7 +4045,7 @@ static inline void source_meta_copy(
   }
 
   // reverse the metadata formatting from register format back to ETSI format.
-  size_t reversed_meta_size = reverse_dv_meta(reversed_meta_buffer, core_meta);
+  reversed_meta_size = reverse_dv_meta(reversed_meta_buffer, core_meta);
   if (reversed_meta_size < ETSI_META_OFFSET)
   {
     pr_err("source_meta_copy: Could not reverse dv metadata.\n");
@@ -4047,26 +4063,16 @@ static inline void source_meta_copy(
   // Copy base ETSI metadata from reversed
   memcpy(combo_meta_buffer, reversed_meta_buffer, ETSI_META_OFFSET);
 
-  size_t combo_meta_size = ETSI_META_OFFSET;
-  unsigned char* combo_index = combo_meta_buffer + ETSI_META_OFFSET;
-  unsigned char* orig_index = orig_meta_buffer + ETSI_META_OFFSET;
-  const unsigned char* orig_end_index = orig_meta_buffer + orig_meta_size;
-
-  size_t pack_capacity =
+  combo_index = combo_meta_buffer + ETSI_META_OFFSET;
+  orig_index = orig_meta_buffer + ETSI_META_OFFSET;
+  orig_end_index = orig_meta_buffer + orig_meta_size;
+  pack_capacity =
     (sizeof(core_meta->raw_metadata) / sizeof(u32) - 1) * 4 + 1;
-  size_t remaining_space = pack_capacity - ETSI_META_OFFSET;
-  size_t remaining_input = orig_meta_size - ETSI_META_OFFSET;
-
-  uint8_t num_levels = 0;
-
-  uint8_t level = 0;
-  bool level_1_done = false;
-  bool level_5_done = false;
-  bool level_8_done = false;
-  size_t level_size_prev = 0;
-  bool allow_level_5_source = (xbmc_meta_level_5 &&
-                               !(xbmc_meta_level_5_osd_st && dolby_vision_xbmc_osd) &&
-                               !(xbmc_meta_level_5_subs_st && dolby_vision_subtitles));
+  remaining_space = pack_capacity - ETSI_META_OFFSET;
+  remaining_input = orig_meta_size - ETSI_META_OFFSET;
+  allow_level_5_source = (xbmc_meta_level_5 &&
+                         !(xbmc_meta_level_5_osd_st && dolby_vision_xbmc_osd) &&
+                         !(xbmc_meta_level_5_subs_st && dolby_vision_subtitles));
 
   if ((debug_dolby & 4) && dump_enable)
     dump_buffer("DOLBY source_meta_copy: combined ETSI display management metadata BEFORE processing", combo_meta_buffer, combo_meta_size);
@@ -4125,6 +4131,8 @@ static inline void source_meta_copy(
       if (level == 5 && level_size >= LEVEL_5_LENGTH)
       {
         u16 orig_left = (u16)((orig_index[5] << 8) | orig_index[6]);
+        u16 orig_top;
+
         if (src_width && vd1_w && (src_width != vd1_w))
           orig_left = (u16)((u32)orig_left * vd1_w / src_width);
         if (level5_w_o != orig_left)
@@ -4135,7 +4143,7 @@ static inline void source_meta_copy(
           orig_index[7] = orig_index[5];
           orig_index[8] = orig_index[6];
         }
-        u16 orig_top = (u16)((orig_index[9] << 8) | orig_index[10]);
+        orig_top = (u16)((orig_index[9] << 8) | orig_index[10]);
         if (src_height && vd1_v && (src_height != vd1_v))
           orig_top = (u16)((u32)orig_top * vd1_v / src_height);
         if (level5_h_o != orig_top)
@@ -5533,6 +5541,7 @@ static void dv_enable_locked(int enable)
 		if (!is_meson_gxm() && !is_meson_txlx()) {
 			hdr_osd_off();
 			hdr_vd1_off();
+			hdr_osd_invalidate();
 		}
 	}
 }
@@ -6012,6 +6021,8 @@ static inline int mode_check(int *mode, unsigned int check_mode, enum signal_for
 static int dolby_vision_policy_process
 	(int *mode, enum signal_format_enum src_format, struct vframe_s *vf)
 {
+	const struct vinfo_s *vinfo;
+
 	if (!dolby_vision_enable || !p_funcs_stb)
 		return 0;
 
@@ -6027,7 +6038,6 @@ static int dolby_vision_policy_process
 	if ((efuse_mode == 1) && !dolby_vision_efuse_bypass) // bypass dv_mode with efuse
 		return mode_check(mode, DOLBY_VISION_OUTPUT_MODE_BYPASS, src_format, "efuse");
 
-	const struct vinfo_s *vinfo;
 	vinfo = get_current_vinfo();
 
 	if (dolby_vision_policy == DOLBY_VISION_FOLLOW_SINK) {
@@ -6280,13 +6290,21 @@ static bool is_hdr10_frame(struct vframe_s *vf)
 	          (dolby_vision_hdr10_policy & HDRP_BY_DV))));
 }
 
-static inline void dolby_vision_set_wait(int mode)
+static void dolby_vision_set_wait(int mode, bool init)
 {
-	if ((mode != DOLBY_VISION_OUTPUT_MODE_BYPASS) &&
-	    (dolby_vision_mode == DOLBY_VISION_OUTPUT_MODE_BYPASS))
-		dolby_vision_wait_on = true;
+	unsigned long flags;
 
-	dolby_vision_target_mode = mode;
+	spin_lock_irqsave(&dv_output_lock, flags);
+	if (dolby_vision_enable) {
+		if (mode != DOLBY_VISION_OUTPUT_MODE_BYPASS &&
+		    dolby_vision_mode == DOLBY_VISION_OUTPUT_MODE_BYPASS) {
+			if (init)
+				dolby_vision_wait_init = true;
+			dolby_vision_wait_on = true;
+		}
+		dolby_vision_target_mode = mode;
+	}
+	spin_unlock_irqrestore(&dv_output_lock, flags);
 }
 
 int dolby_vision_check_mvc(struct vframe_s *vf)
@@ -6297,7 +6315,7 @@ int dolby_vision_check_mvc(struct vframe_s *vf)
 		/* mvc source, but dovi enabled, need bypass dv */
 		mode = dolby_vision_mode;
 		if (dolby_vision_policy_process(&mode, FORMAT_MVC, vf)) {
-			dolby_vision_set_wait(mode);
+			dolby_vision_set_wait(mode, false);
 			return 1;
 		}
 	}
@@ -6313,7 +6331,7 @@ int dolby_vision_check_hlg(struct vframe_s *vf)
 		/* hlg source, but dovi not enabled */
 		mode = dolby_vision_mode;
 		if (dolby_vision_policy_process(&mode, FORMAT_HLG, vf)) {
-			dolby_vision_set_wait(mode);
+			dolby_vision_set_wait(mode, false);
 			return 1;
 		}
 	}
@@ -6329,7 +6347,7 @@ int dolby_vision_check_hdr10plus(struct vframe_s *vf)
 		/* hdr10+ source, but dovi not enabled */
 		mode = dolby_vision_mode;
 		if (dolby_vision_policy_process(&mode, FORMAT_HDR10PLUS, vf)) {
-			dolby_vision_set_wait(mode);
+			dolby_vision_set_wait(mode, false);
 			return 1;
 		}
 	}
@@ -6345,7 +6363,7 @@ int dolby_vision_check_cuva(struct vframe_s *vf)
 		/* dovi source, but dovi not enabled */
 		mode = dolby_vision_mode;
 		if (dolby_vision_policy_process(&mode, FORMAT_CUVA, vf)) {
-			dolby_vision_set_wait(mode);
+			dolby_vision_set_wait(mode, false);
 			return 1;
 		}
 	}
@@ -6361,7 +6379,7 @@ int dolby_vision_check_hdr10(struct vframe_s *vf)
 		/* hdr10 source, but dovi not enabled */
 		mode = dolby_vision_mode;
 		if (dolby_vision_policy_process(&mode, FORMAT_HDR10, vf)) {
-			dolby_vision_set_wait(mode);
+			dolby_vision_set_wait(mode, false);
 			return 1;
 		}
 	}
@@ -7639,6 +7657,9 @@ static const u16 max_direct_to_nits_lut_2_adj[32] = {
 
 static inline void set_hdr10_data_for_dv_ll(void)
 {
+	u16 vsvdb_max = 0;
+	u16 vsvdb_min = 0;
+
 	hdr10_data.features =
 	  (1 << 29)   // 1 video available / present
 	| (5 << 26)   // 5 unspecified
@@ -7650,8 +7671,6 @@ static inline void set_hdr10_data_for_dv_ll(void)
 
 	set_dolby_vsvdb_source_cs();
 
-	u16 vsvdb_max = 0;
-	u16 vsvdb_min = 0;
 	extract_dolby_vsvdb_source_lum(&vsvdb_min, &vsvdb_max);
 
 	hdr10_data.luminance[0] =
@@ -7773,10 +7792,14 @@ static void load_dolby_vsvdb(const struct dv_info *dv_info, enum signal_format_e
 			if (xbmc_dv_vsvdb_v1 && (v == 2) && (((vsvdb_max > 2671) && (vsvdb_max < 3907)) || ((vsvdb_max > 3906) && (xbmc_dv_md_source_max_pq != 4095))))
 			{
 				unsigned char temp, temp_2;
+				u8 max_idx_2;
+				u16 temp_max_2;
+				u8 max_idx_1;
+
 				x[0] = 0x27;
-				u8 max_idx_2 = x[2] >> 3;
-				u16 temp_max_2 = max_direct_to_pq_lut_2[max_idx_2];
-				u8 max_idx_1 = find_closest_lut_index(temp_max_2, max_direct_to_pq_lut, 128);
+				max_idx_2 = x[2] >> 3;
+				temp_max_2 = max_direct_to_pq_lut_2[max_idx_2];
+				max_idx_1 = find_closest_lut_index(temp_max_2, max_direct_to_pq_lut, 128);
 				if ((max_idx_1 > 17) && (max_idx_1 < 127)) max_idx_1 = max_idx_1 + 1;
 				x[1] = max_idx_1 << 1;
 				x[2] = 0x01;
@@ -8066,11 +8089,11 @@ static int send_hdmi_pkt_locked
 		signal = SIGNAL_HDR10;
 
 	} else if (dst_format == FORMAT_DOVI) {
+		struct dv_vsif_para vsif;
 
 		sdr_transition_delay = 0;
 		WRITE_ONCE(last_sdr_wcg_bt2020, false);
 
-		struct dv_vsif_para vsif;
 		memset(&vsif, 0, sizeof(vsif));
 		if (vinfo) prepare_vsif_pkt(&vsif, &dovi_setting, vinfo, src_format);
 
@@ -9196,6 +9219,8 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 		const unsigned char version = (x[0] >> 5) & 0x07;
 		u16 vsvdb_min = 0;
 		u16 vsvdb_max = 0;
+		u16 calc_vsvdb_max;
+
 		switch (version)
 		{
 			case 0:
@@ -9222,14 +9247,13 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 		else
 			xbmc_dv_md_source_max_pq =  vsvdb_max;
 
-		u16 calc_vsvdb_max = xbmc_dv_md_source_max_pq ?
+		calc_vsvdb_max = xbmc_dv_md_source_max_pq ?
 			min_t(unsigned short, xbmc_dv_md_source_max_pq, vsvdb_max) : vsvdb_max;
-		u16 new_min = vsvdb_min;
-		u16 new_max = vsvdb_max;
 		if ((vsvdb_min != 0) || (vsvdb_max != calc_vsvdb_max))
 		{
-			new_min = 0;
-			new_max = calc_vsvdb_max;
+			u16 new_min = 0;
+			u16 new_max = calc_vsvdb_max;
+
 			switch (version)
 			{
 				case 0:
@@ -9242,9 +9266,11 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 				case 1:
 				{
 					u8 min_idx = 0;
+					u8 max_idx;
+
 					if ((xbmc_dv_md_source_max_pq == 3388) && (new_max > 3377)) new_max = 3377;
   					else if ((xbmc_dv_md_source_max_pq == 3696) && (new_max > 3690)) new_max = 3690;
-					u8 max_idx = find_closest_lut_index(new_max, max_direct_to_pq_lut, 128);
+					max_idx = find_closest_lut_index(new_max, max_direct_to_pq_lut, 128);
 					x[1] = (max_idx << 1) | (x[1] & 0x01);
 					x[2] = (min_idx << 1) | (x[2] & 0x01);
 					break;
@@ -10015,9 +10041,7 @@ int dolby_vision_wait_metadata(struct vframe_s *vf)
 			if (mode != DOLBY_VISION_OUTPUT_MODE_BYPASS &&
 			    dolby_vision_mode == DOLBY_VISION_OUTPUT_MODE_BYPASS)
 			{
-				dolby_vision_wait_init = true;
-				dolby_vision_target_mode = mode;
-				dolby_vision_wait_on = true;
+				dolby_vision_set_wait(mode, true);
 
 				/*dv off->on, delay vframe*/
 				if (dolby_vision_policy == DOLBY_VISION_FOLLOW_SOURCE &&
@@ -10139,9 +10163,7 @@ int dolby_vision_update_src_format(struct vframe_s *vf, u8 toggle_mode)
 			if (mode != DOLBY_VISION_OUTPUT_MODE_BYPASS &&
 			    dolby_vision_mode == DOLBY_VISION_OUTPUT_MODE_BYPASS)
 			{
-				dolby_vision_wait_init = true;
-				dolby_vision_target_mode = mode;
-				dolby_vision_wait_on = true;
+				dolby_vision_set_wait(mode, true);
 				if (debug_dolby & 2) pr_dolby_dbg("%s dolby_vision_need_wait src=%d mode=%d\n",
 							__func__, check_format, mode);
 			}
@@ -10672,6 +10694,21 @@ bool is_dolby_vision_on(void)
 }
 EXPORT_SYMBOL(is_dolby_vision_on);
 
+bool dolby_vision_lock_native_osd(unsigned long *flags)
+{
+	spin_lock_irqsave(&dv_output_lock, *flags);
+	if (!is_dolby_vision_on())
+		return true;
+
+	spin_unlock_irqrestore(&dv_output_lock, *flags);
+	return false;
+}
+
+void dolby_vision_unlock_native_osd(unsigned long flags)
+{
+	spin_unlock_irqrestore(&dv_output_lock, flags);
+}
+
 bool is_dolby_vision_video_on(void)
 {
 	return dolby_vision_core1_on;
@@ -10697,10 +10734,17 @@ EXPORT_SYMBOL(dolby_vision_set_toggle_flag);
 
 void set_dolby_vision_mode(int mode)
 {
+	unsigned long flags;
+
 	if ((is_meson_box() || is_meson_txlx() || is_meson_tm2()) && dolby_vision_enable)
 	{
 		if (dolby_vision_policy_process(&mode, get_cur_src_format(), NULL))
 		{
+			spin_lock_irqsave(&dv_output_lock, flags);
+			if (!dolby_vision_enable) {
+				spin_unlock_irqrestore(&dv_output_lock, flags);
+				return;
+			}
 			dolby_vision_set_toggle_flag(1);
 			if (mode != DOLBY_VISION_OUTPUT_MODE_BYPASS &&
 			    dolby_vision_mode == DOLBY_VISION_OUTPUT_MODE_BYPASS)
@@ -10709,6 +10753,7 @@ void set_dolby_vision_mode(int mode)
 			if (debug_dolby & 2) pr_info("DOVI output change from %d to %d\n", dolby_vision_mode, mode);
 			dolby_vision_target_mode = mode;
 			dolby_vision_mode = mode;
+			spin_unlock_irqrestore(&dv_output_lock, flags);
 		}
 	}
 }
@@ -10813,6 +10858,7 @@ bool chip_support_dv(void)
 static int dv_register_common(const struct dolby_vision_func_s *func)
 {
 	int ret = -1;
+	unsigned long flags;
 	unsigned int reg_clk;
 	unsigned int reg_value;
 	const struct vinfo_s *vinfo = get_current_vinfo();
@@ -10833,10 +10879,12 @@ static int dv_register_common(const struct dolby_vision_func_s *func)
 					    &current_sink_available);
 		else
 			pr_info("sink not available\n");
+		spin_lock_irqsave(&dv_output_lock, flags);
 		dolby_vision_on = true;
 		dolby_vision_wait_on = false;
 		dolby_vision_wait_init = false;
 		dolby_vision_on_in_uboot = 0;
+		spin_unlock_irqrestore(&dv_output_lock, flags);
 	}
 
 	if (!chip_support_dv()) {

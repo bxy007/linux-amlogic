@@ -233,6 +233,7 @@ extern void hdr_init(struct hdr_data_t *phdr_data);
 extern void hdr_exit(void);
 extern void hdr_set_cfg_osd_100(int val);
 extern void hdr_osd_off(void);
+void hdr_osd_invalidate(void);
 extern void hdr_vd1_off(void);
 void hdr_vd2_off(void);
 void hdr_vd1_iptmap(void);

@@ -1769,7 +1769,7 @@ void video_post_process(
 		break;
 
 	case HDRTYPE_MVC:
-		hdr_osd_off();
+		hdr_func(OSD1_HDR, HDR_BYPASS, vinfo, NULL);
 		hdr_vd1_off();
 		hdr_vd2_off();
 		break;

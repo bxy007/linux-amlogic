@@ -6632,6 +6632,10 @@ exit:
 	if (gvideo_recv[1])
 		gvideo_recv[1]->func->late_proc(gvideo_recv[1]);
 
+#ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_VECM
+	/* Runs after both video paths, including the early exit on pause. */
+	amvecm_osd_hdr_on_vs();
+#endif
 #ifdef CONFIG_AMLOGIC_MEDIA_VSYNC_RDMA
 	cur_rdma_buf = cur_dispbuf;
 	pip_rdma_buf = cur_pipbuf;

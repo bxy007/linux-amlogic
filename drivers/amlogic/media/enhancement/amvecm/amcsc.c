@@ -75,16 +75,6 @@ signed int saturation_offset;
 int pre_bs_proc_en;
 /*hdr------------------------------------*/
 
-void hdr_osd_off(void)
-{
-	enum hdr_process_sel cur_hdr_process;
-
-	cur_hdr_process = hdr_func(
-		OSD1_HDR, HDR_BYPASS, get_current_vinfo(), NULL);
-	pr_csc(8, "module=OSD1_HDR, process=HDR_BYPASS(%d, %d)\n",
-		HDR_BYPASS, cur_hdr_process);
-}
-
 void hdr_vd1_off(void)
 {
 	enum hdr_process_sel cur_hdr_process;

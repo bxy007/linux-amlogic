@@ -20,9 +20,11 @@
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/errno.h>
+#include <linux/spinlock.h>
 #include <linux/amlogic/media/vfm/vframe.h>
 #include <linux/amlogic/media/amvecm/amvecm.h>
 #include <linux/amlogic/media/amdolbyvision/dolby_vision.h>
+#include "amcsc.h"
 #include "set_hdr2_v0.h"
 #include "arch/vpp_hdr_regs.h"
 #include "arch/vpp_regs.h"
@@ -668,7 +670,23 @@ module_param(hdr2_debug, uint, 0664);
 MODULE_PARM_DESC(hdr2_debug, "\n hdr2_debug\n");
 
 static bool osd_pq_bypass;
-module_param(osd_pq_bypass, bool, 0664);
+
+static int osd_pq_bypass_set(const char *val, const struct kernel_param *kp)
+{
+	bool bypass;
+	int ret = kstrtobool(val ? val : "1", &bypass);
+
+	if (!ret)
+		WRITE_ONCE(*(bool *)kp->arg, bypass);
+	return ret;
+}
+
+static const struct kernel_param_ops osd_pq_bypass_ops = {
+	.flags = KERNEL_PARAM_OPS_FL_NOARG,
+	.set = osd_pq_bypass_set,
+	.get = param_get_bool,
+};
+module_param_cb(osd_pq_bypass, &osd_pq_bypass_ops, &osd_pq_bypass, 0664);
 MODULE_PARM_DESC(osd_pq_bypass, "\n osd_pq_bypass\n");
 
 /* gamut 3x3 matrix*/
@@ -2262,7 +2280,12 @@ void hdr_hist_config(
 
 struct hdr_proc_lut_param_s hdr_lut_param;
 
-enum hdr_process_sel hdr_func(
+/* Native and Dolby OSD1 submissions share the ownership lock. Video HDR
+ * paths use their existing scratch storage independently of that lock.
+ */
+static struct hdr_proc_lut_param_s osd_hdr_lut_param;
+
+static enum hdr_process_sel hdr_program(
 	enum hdr_module_sel module_sel,
 	u32 hdr_process_select,
 	struct vinfo_s *vinfo,
@@ -2271,6 +2294,8 @@ enum hdr_process_sel hdr_func(
 	int bit_depth;
 	unsigned int i = 0, j = 0;
 	struct hdr_proc_mtx_param_s hdr_mtx_param;
+	struct hdr_proc_lut_param_s *lut = module_sel == OSD1_HDR ?
+		&osd_hdr_lut_param : &hdr_lut_param;
 	int output_mode;
 	bool mtx_only_mode = false;
 	bool eo_gmt_bit_mode = false;
@@ -2286,27 +2311,15 @@ enum hdr_process_sel hdr_func(
 	       module_sel,
 	       hdr_process_select);
 
-	if (disable_flush_flag)
-		return hdr_process_select;
-
 	memset(&hdr_mtx_param, 0, sizeof(struct hdr_proc_mtx_param_s));
-	memset(&hdr_lut_param, 0, sizeof(struct hdr_proc_lut_param_s));
-
-	/* Software PQ OSD is already full-range BT.2020 RGB.  Bypass the
-	 * complete SDR-to-HDR transform, not just its transfer LUTs: applying
-	 * the BT.709-to-BT.2020 gamut matrix to PQ values also changes colors
-	 * and luminance.  HDR_BYPASS retains RGB-to-limited-YCbCr conversion
-	 * for the video blend path, including the G12 OSD blend workaround.
-	 */
-	if (module_sel == OSD1_HDR && osd_pq_bypass)
-		hdr_process_select = HDR_BYPASS | RGB_OSD;
+	memset(lut, 0, sizeof(*lut));
 
 	if ((module_sel == OSD1_HDR) &&
 	    (cpu_after_eq(MESON_CPU_MAJOR_ID_G12A))) {
 		/* turn off OSD mtx and use HDR for g12, sm1, tl1 */
 		VSYNC_WRITE_VPP_REG(
 			VPP_WRAP_OSD1_MATRIX_EN_CTRL, 0);
-		if (!is_dolby_vision_on() || is_hdr_tvmode() || osd_pq_bypass)
+		if (!is_dolby_vision_on() || is_hdr_tvmode())
 			hdr_process_select |= RGB_OSD;
 		/*for g12a/g12b osd blend shift rtl bug*/
 		if (is_meson_g12a_cpu() ||
@@ -2339,368 +2352,368 @@ enum hdr_process_sel hdr_func(
 	if (hdr_process_select & IPT_MAP) {
 		mtx_only_mode = true;
 		for (i = 0; i < HDR2_OETF_LUT_SIZE; i++) {
-			hdr_lut_param.oetf_lut[i] =	oe_y_lut_bypass[i];
-			hdr_lut_param.ogain_lut[i] = oo_y_lut_bypass[i];
+			lut->oetf_lut[i] =	oe_y_lut_bypass[i];
+			lut->ogain_lut[i] = oo_y_lut_bypass[i];
 			if (i < HDR2_EOTF_LUT_SIZE)
-				hdr_lut_param.eotf_lut[i] =
+				lut->eotf_lut[i] =
 					eo_y_lut_bypass[i];
 			if (i < HDR2_CGAIN_LUT_SIZE)
-				hdr_lut_param.cgain_lut[i] =
+				lut->cgain_lut[i] =
 					cgain_lut_bypass[i] - 1;
 		}
-		hdr_lut_param.bitdepth = bit_depth;
-		hdr_lut_param.lut_on = LUT_OFF;
-		hdr_lut_param.cgain_en = LUT_OFF;
-		hdr_lut_param.hist_en = LUT_OFF;
+		lut->bitdepth = bit_depth;
+		lut->lut_on = LUT_OFF;
+		lut->cgain_en = LUT_OFF;
+		lut->hist_en = LUT_OFF;
 	} else if (hdr_process_select & HDR_BYPASS ||
 		   hdr_process_select & HLG_BYPASS ||
 		   hdr_process_select & CUVA_BYPASS) {
 		for (i = 0; i < HDR2_OETF_LUT_SIZE; i++) {
-			hdr_lut_param.oetf_lut[i] =	oe_y_lut_bypass[i];
-			hdr_lut_param.ogain_lut[i] = oo_y_lut_bypass[i];
+			lut->oetf_lut[i] =	oe_y_lut_bypass[i];
+			lut->ogain_lut[i] = oo_y_lut_bypass[i];
 			if (i < HDR2_EOTF_LUT_SIZE)
-				hdr_lut_param.eotf_lut[i] =
+				lut->eotf_lut[i] =
 					eo_y_lut_bypass[i];
 			if (i < HDR2_CGAIN_LUT_SIZE)
-				hdr_lut_param.cgain_lut[i] =
+				lut->cgain_lut[i] =
 					cgain_lut_bypass[i] - 1;
 		}
 
 		if (always_full_func) {
-			hdr_lut_param.lut_on = LUT_ON;
-			hdr_lut_param.cgain_en = LUT_ON;
+			lut->lut_on = LUT_ON;
+			lut->cgain_en = LUT_ON;
 		} else {
-			hdr_lut_param.lut_on = LUT_OFF;
-			hdr_lut_param.cgain_en = LUT_OFF;
+			lut->lut_on = LUT_OFF;
+			lut->cgain_en = LUT_OFF;
 		}
-		hdr_lut_param.bitdepth = bit_depth;
+		lut->bitdepth = bit_depth;
 	} else if (hdr_process_select & HDR_SDR ||
 		hdr_process_select & HDR10P_SDR ||
 		hdr_process_select & CUVA_SDR) {
 		for (i = 0; i < HDR2_OETF_LUT_SIZE; i++) {
-			hdr_lut_param.oetf_lut[i]  = oe_y_lut_sdr[i];
-			hdr_lut_param.ogain_lut[i] = oo_y_lut_hdr_sdr[i];
+			lut->oetf_lut[i]  = oe_y_lut_sdr[i];
+			lut->ogain_lut[i] = oo_y_lut_hdr_sdr[i];
 			if (i < HDR2_EOTF_LUT_SIZE) {
 				if (eo_gmt_bit_mode)
-					hdr_lut_param.eotf_lut[i] =
+					lut->eotf_lut[i] =
 					eo_y_lut_pq[i];
 				else
-					hdr_lut_param.eotf_lut[i] =
+					lut->eotf_lut[i] =
 					eo_y_lut_hdr[i];
 			}
 			if (i < HDR2_CGAIN_LUT_SIZE)
-				hdr_lut_param.cgain_lut[i] = cgain_lut1[i] - 1;
+				lut->cgain_lut[i] = cgain_lut1[i] - 1;
 		}
 
 		if (is_meson_g12a_cpu() ||
 		    is_meson_g12b_cpu()) {
 			for (i = 0; i < HDR2_OETF_LUT_SIZE; i++) {
-				hdr_lut_param.oetf_lut[i]  = oe_y_lut_sdr[i];
-				hdr_lut_param.ogain_lut[i] = oo_y_lut_hdr_sdr_bp[i];
+				lut->oetf_lut[i]  = oe_y_lut_sdr[i];
+				lut->ogain_lut[i] = oo_y_lut_hdr_sdr_bp[i];
 				if (i < HDR2_EOTF_LUT_SIZE)
-					hdr_lut_param.eotf_lut[i] =
+					lut->eotf_lut[i] =
 						eo_y_lut_hdr_merge_oo[i];
 
 				if (i < HDR2_CGAIN_LUT_SIZE)
-					hdr_lut_param.cgain_lut[i] = cgain_lut1[i] - 1;
+					lut->cgain_lut[i] = cgain_lut1[i] - 1;
 			}
 		}
-		hdr_lut_param.lut_on = LUT_ON;
-		hdr_lut_param.bitdepth = bit_depth;
-		hdr_lut_param.cgain_en = LUT_OFF;
-		hdr_lut_param.hist_en = LUT_ON;
+		lut->lut_on = LUT_ON;
+		lut->bitdepth = bit_depth;
+		lut->cgain_en = LUT_OFF;
+		lut->hist_en = LUT_ON;
 	} else if (hdr_process_select & SDR_HDR) {
 		for (i = 0; i < HDR2_OETF_LUT_SIZE; i++) {
-			hdr_lut_param.oetf_lut[i]  = oe_y_lut_hdr[i];
-			hdr_lut_param.ogain_lut[i] = oo_y_lut_sdr_hdr[i];
+			lut->oetf_lut[i]  = oe_y_lut_hdr[i];
+			lut->ogain_lut[i] = oo_y_lut_sdr_hdr[i];
 			if (i < HDR2_EOTF_LUT_SIZE)
-				hdr_lut_param.eotf_lut[i] = eo_y_lut_sdr[i];
+				lut->eotf_lut[i] = eo_y_lut_sdr[i];
 			if (i < HDR2_CGAIN_LUT_SIZE)
-				hdr_lut_param.cgain_lut[i] =
+				lut->cgain_lut[i] =
 					cgain_lut_bypass[i] - 1;
 		}
-		hdr_lut_param.lut_on = LUT_ON;
-		hdr_lut_param.bitdepth = bit_depth;
-		hdr_lut_param.cgain_en = LUT_ON;
-		hdr_lut_param.hist_en = LUT_OFF;
+		lut->lut_on = LUT_ON;
+		lut->bitdepth = bit_depth;
+		lut->cgain_en = LUT_ON;
+		lut->hist_en = LUT_OFF;
 	} else if (hdr_process_select & HLG_SDR) {
 		for (i = 0; i < HDR2_OETF_LUT_SIZE; i++) {
-			hdr_lut_param.oetf_lut[i]  = oe_y_lut_sdr[i];
-			hdr_lut_param.ogain_lut[i] = oo_y_lut_hlg_sdr[i];
+			lut->oetf_lut[i]  = oe_y_lut_sdr[i];
+			lut->ogain_lut[i] = oo_y_lut_hlg_sdr[i];
 			if (i < HDR2_EOTF_LUT_SIZE) {
 				if (eo_gmt_bit_mode)
-					hdr_lut_param.eotf_lut[i] =
+					lut->eotf_lut[i] =
 					eo_y_lut_hlg[i];
 				else
-					hdr_lut_param.eotf_lut[i] =
+					lut->eotf_lut[i] =
 					eo_y_lut_hlg_23[i];
 			}
 			if (i < HDR2_CGAIN_LUT_SIZE)
-				hdr_lut_param.cgain_lut[i] = cgain_lut1[i] - 1;
+				lut->cgain_lut[i] = cgain_lut1[i] - 1;
 		}
-		hdr_lut_param.lut_on = LUT_ON;
-		hdr_lut_param.bitdepth = bit_depth;
-		hdr_lut_param.cgain_en = LUT_ON;
-		hdr_lut_param.hist_en = LUT_ON;
+		lut->lut_on = LUT_ON;
+		lut->bitdepth = bit_depth;
+		lut->cgain_en = LUT_ON;
+		lut->hist_en = LUT_ON;
 	} else if (hdr_process_select & HLG_HDR) {
 		for (i = 0; i < HDR2_OETF_LUT_SIZE; i++) {
-			hdr_lut_param.oetf_lut[i]  = oe_y_lut_hdr[i];
-			hdr_lut_param.ogain_lut[i] = oo_y_lut_hlg_hdr[i];
+			lut->oetf_lut[i]  = oe_y_lut_hdr[i];
+			lut->ogain_lut[i] = oo_y_lut_hlg_hdr[i];
 			if (i < HDR2_EOTF_LUT_SIZE)
-				hdr_lut_param.eotf_lut[i] = eo_y_lut_hlg[i];
+				lut->eotf_lut[i] = eo_y_lut_hlg[i];
 			if (i < HDR2_CGAIN_LUT_SIZE)
-				hdr_lut_param.cgain_lut[i] = cgain_lut1[i] - 1;
+				lut->cgain_lut[i] = cgain_lut1[i] - 1;
 		}
-		hdr_lut_param.lut_on = LUT_ON;
-		hdr_lut_param.bitdepth = bit_depth;
-		hdr_lut_param.cgain_en = LUT_ON;
-		hdr_lut_param.hist_en = LUT_ON;
+		lut->lut_on = LUT_ON;
+		lut->bitdepth = bit_depth;
+		lut->cgain_en = LUT_ON;
+		lut->hist_en = LUT_ON;
 	} else if (hdr_process_select & CUVA_HDR) {
 		/* CUVA_HDR workaround, need mingliang modify */
 		for (i = 0; i < HDR2_OETF_LUT_SIZE; i++) {
-			hdr_lut_param.oetf_lut[i] = oe_y_lut_bypass[i];
-			hdr_lut_param.ogain_lut[i] = oo_y_lut_bypass[i];
+			lut->oetf_lut[i] = oe_y_lut_bypass[i];
+			lut->ogain_lut[i] = oo_y_lut_bypass[i];
 			if (i < HDR2_EOTF_LUT_SIZE)
-				hdr_lut_param.eotf_lut[i] =
+				lut->eotf_lut[i] =
 					eo_y_lut_bypass[i];
 			if (i < HDR2_CGAIN_LUT_SIZE)
-				hdr_lut_param.cgain_lut[i] =
+				lut->cgain_lut[i] =
 					cgain_lut_bypass[i] - 1;
 		}
 		if (always_full_func) {
-			hdr_lut_param.lut_on = LUT_ON;
-			hdr_lut_param.cgain_en = LUT_ON;
+			lut->lut_on = LUT_ON;
+			lut->cgain_en = LUT_ON;
 		} else {
-			hdr_lut_param.lut_on = LUT_OFF;
-			hdr_lut_param.cgain_en = LUT_OFF;
+			lut->lut_on = LUT_OFF;
+			lut->cgain_en = LUT_OFF;
 		}
-		hdr_lut_param.bitdepth = bit_depth;
+		lut->bitdepth = bit_depth;
 	} else if (hdr_process_select & SDR_HLG) {
 		for (i = 0; i < HDR2_OETF_LUT_SIZE; i++) {
-			hdr_lut_param.oetf_lut[i]  = oe_y_lut_hlg[i];
-			hdr_lut_param.ogain_lut[i] = oo_y_lut_sdr_hlg[i];
+			lut->oetf_lut[i]  = oe_y_lut_hlg[i];
+			lut->ogain_lut[i] = oo_y_lut_sdr_hlg[i];
 			if (i < HDR2_EOTF_LUT_SIZE)
-				hdr_lut_param.eotf_lut[i] = eo_y_lut_sdr[i];
+				lut->eotf_lut[i] = eo_y_lut_sdr[i];
 			if (i < HDR2_CGAIN_LUT_SIZE)
-				hdr_lut_param.cgain_lut[i] =
+				lut->cgain_lut[i] =
 					cgain_lut_bypass[i] - 1;
 		}
 		if (always_full_func)
-			hdr_lut_param.cgain_en = LUT_ON;
+			lut->cgain_en = LUT_ON;
 		else
-			hdr_lut_param.cgain_en = LUT_OFF;
-		hdr_lut_param.lut_on = LUT_ON;
-		hdr_lut_param.bitdepth = bit_depth;
-		hdr_lut_param.hist_en = LUT_OFF;
+			lut->cgain_en = LUT_OFF;
+		lut->lut_on = LUT_ON;
+		lut->bitdepth = bit_depth;
+		lut->hist_en = LUT_OFF;
 	} else if (hdr_process_select & HLG_CUVA) {
 		for (i = 0; i < HDR2_OETF_LUT_SIZE; i++) {
-			hdr_lut_param.oetf_lut[i]  = oe_y_lut_hdr[i];
-			hdr_lut_param.ogain_lut[i] = oo_y_lut_hlg_hdr[i];
+			lut->oetf_lut[i]  = oe_y_lut_hdr[i];
+			lut->ogain_lut[i] = oo_y_lut_hlg_hdr[i];
 			if (i < HDR2_EOTF_LUT_SIZE)
-				hdr_lut_param.eotf_lut[i] = eo_y_lut_hlg[i];
+				lut->eotf_lut[i] = eo_y_lut_hlg[i];
 			if (i < HDR2_CGAIN_LUT_SIZE)
-				hdr_lut_param.cgain_lut[i] = cgain_lut1[i] - 1;
+				lut->cgain_lut[i] = cgain_lut1[i] - 1;
 		}
-		hdr_lut_param.lut_on = LUT_ON;
-		hdr_lut_param.bitdepth = bit_depth;
-		hdr_lut_param.cgain_en = LUT_ON;
-		hdr_lut_param.hist_en = LUT_ON;
+		lut->lut_on = LUT_ON;
+		lut->bitdepth = bit_depth;
+		lut->cgain_en = LUT_ON;
+		lut->hist_en = LUT_ON;
 	} else if (hdr_process_select & SDR_IPT) {
 		for (i = 0; i < HDR2_OETF_LUT_SIZE; i++) {
-			hdr_lut_param.oetf_lut[i]  = oe_y_lut_hdr[i];
+			lut->oetf_lut[i]  = oe_y_lut_hdr[i];
 			output_mode = get_dolby_vision_target_mode();
 			if (output_mode == DOLBY_VISION_OUTPUT_MODE_SDR10 ||
 			output_mode == DOLBY_VISION_OUTPUT_MODE_SDR8)
-				hdr_lut_param.ogain_lut[i] =
+				lut->ogain_lut[i] =
 					512 * 80 / 10000;
 					/* oo_y_lut_sdr_hdr_250[i]; */
 			else if (output_mode == DOLBY_VISION_OUTPUT_MODE_HDR10)
-				hdr_lut_param.ogain_lut[i] =
+				lut->ogain_lut[i] =
 					oo_y_lut_sdr_hdr_250[i];
 			else if (output_mode == DOLBY_VISION_OUTPUT_MODE_IPT ||
 			output_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL)
-				hdr_lut_param.ogain_lut[i] =
+				lut->ogain_lut[i] =
 					oo_y_lut_sdr_hdr_300[i];
 			if (i < HDR2_EOTF_LUT_SIZE)
-				hdr_lut_param.eotf_lut[i] = eo_y_lut_sdr[i];
+				lut->eotf_lut[i] = eo_y_lut_sdr[i];
 			if (i < HDR2_CGAIN_LUT_SIZE)
-				hdr_lut_param.cgain_lut[i] =
+				lut->cgain_lut[i] =
 					cgain_lut0[i] - 1;
 		}
 		//pr_info("\t oo_gain = %lld of 512\n",
-		//	hdr_lut_param.ogain_lut[0]);
-		hdr_lut_param.lut_on = LUT_ON;
-		hdr_lut_param.bitdepth = bit_depth;
-		hdr_lut_param.cgain_en = LUT_ON;
-		hdr_lut_param.hist_en = LUT_OFF;
+		//	lut->ogain_lut[0]);
+		lut->lut_on = LUT_ON;
+		lut->bitdepth = bit_depth;
+		lut->cgain_en = LUT_ON;
+		lut->hist_en = LUT_OFF;
 	} else if (hdr_process_select & HLG_IPT) {
 		for (i = 0; i < HDR2_OETF_LUT_SIZE; i++) {
-			hdr_lut_param.oetf_lut[i]  = oe_y_lut_hdr[i];
-			// hdr_lut_param.ogain_lut[i] = oo_y_lut_bypass[i];
+			lut->oetf_lut[i]  = oe_y_lut_hdr[i];
+			// lut->ogain_lut[i] = oo_y_lut_bypass[i];
 			output_mode = get_dolby_vision_target_mode();
 			if (output_mode == DOLBY_VISION_OUTPUT_MODE_SDR10 ||
 			output_mode == DOLBY_VISION_OUTPUT_MODE_SDR8)
-				hdr_lut_param.ogain_lut[i] =
+				lut->ogain_lut[i] =
 					oo_y_lut_hdr_hdr_1200[i];
 			else if (output_mode ==
 			DOLBY_VISION_OUTPUT_MODE_HDR10)
-				hdr_lut_param.ogain_lut[i] =
+				lut->ogain_lut[i] =
 					oo_y_lut_hdr_hdr_2500[i];
 			else if (output_mode == DOLBY_VISION_OUTPUT_MODE_IPT ||
 			output_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL)
-				hdr_lut_param.ogain_lut[i] =
+				lut->ogain_lut[i] =
 					oo_y_lut_hdr_hdr_4000[i];
 			if (i < HDR2_EOTF_LUT_SIZE)
-				hdr_lut_param.eotf_lut[i] = eo_y_lut_hlg[i];
+				lut->eotf_lut[i] = eo_y_lut_hlg[i];
 			if (i < HDR2_CGAIN_LUT_SIZE)
-				hdr_lut_param.cgain_lut[i] =
+				lut->cgain_lut[i] =
 					cgain_lut0[i] - 1;
 		}
 		//pr_info("\t oo_gain = %lld of 512\n",
-		//	hdr_lut_param.ogain_lut[0]);
-		hdr_lut_param.lut_on = LUT_ON;
-		hdr_lut_param.bitdepth = bit_depth;
-		hdr_lut_param.cgain_en = LUT_ON;
-		hdr_lut_param.hist_en = LUT_ON;
+		//	lut->ogain_lut[0]);
+		lut->lut_on = LUT_ON;
+		lut->bitdepth = bit_depth;
+		lut->cgain_en = LUT_ON;
+		lut->hist_en = LUT_ON;
 	} else if (hdr_process_select & CUVA_IPT) {
 		for (i = 0; i < HDR2_OETF_LUT_SIZE; i++) {
-			hdr_lut_param.oetf_lut[i]  = oe_y_lut_hdr[i];
+			lut->oetf_lut[i]  = oe_y_lut_hdr[i];
 			output_mode = get_dolby_vision_target_mode();
 			if (output_mode == DOLBY_VISION_OUTPUT_MODE_SDR10 ||
 			output_mode == DOLBY_VISION_OUTPUT_MODE_SDR8)
-				hdr_lut_param.ogain_lut[i] =
+				lut->ogain_lut[i] =
 					oo_y_lut_hdr_hdr_1200[i];
 			else if (output_mode == DOLBY_VISION_OUTPUT_MODE_HDR10)
-				hdr_lut_param.ogain_lut[i] =
+				lut->ogain_lut[i] =
 					oo_y_lut_bypass[i];
 			else if (output_mode == DOLBY_VISION_OUTPUT_MODE_IPT ||
 			output_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL)
-				hdr_lut_param.ogain_lut[i] =
+				lut->ogain_lut[i] =
 					oo_y_lut_bypass[i];
 			if (i < HDR2_EOTF_LUT_SIZE)
-				hdr_lut_param.eotf_lut[i] = eo_y_lut_pq[i];
+				lut->eotf_lut[i] = eo_y_lut_pq[i];
 			if (i < HDR2_CGAIN_LUT_SIZE)
-				hdr_lut_param.cgain_lut[i] =
+				lut->cgain_lut[i] =
 					cgain_lut0[i] - 1;
 		}
 		//pr_info("\t oo_gain = %lld of 512\n",
-		//	hdr_lut_param.ogain_lut[0]);
-		hdr_lut_param.lut_on = LUT_ON;
-		hdr_lut_param.bitdepth = bit_depth;
-		hdr_lut_param.cgain_en = LUT_ON;
-		hdr_lut_param.hist_en = LUT_ON;
+		//	lut->ogain_lut[0]);
+		lut->lut_on = LUT_ON;
+		lut->bitdepth = bit_depth;
+		lut->cgain_en = LUT_ON;
+		lut->hist_en = LUT_ON;
 	} else if (hdr_process_select & HDR_IPT) {
 		for (i = 0; i < HDR2_OETF_LUT_SIZE; i++) {
-			hdr_lut_param.oetf_lut[i]  = oe_y_lut_hdr[i];
+			lut->oetf_lut[i]  = oe_y_lut_hdr[i];
 			output_mode = get_dolby_vision_target_mode();
 			if (output_mode == DOLBY_VISION_OUTPUT_MODE_SDR10 ||
 			output_mode == DOLBY_VISION_OUTPUT_MODE_SDR8)
-				hdr_lut_param.ogain_lut[i] =
+				lut->ogain_lut[i] =
 					oo_y_lut_hdr_hdr_1200[i];
 			else if (output_mode == DOLBY_VISION_OUTPUT_MODE_HDR10)
-				hdr_lut_param.ogain_lut[i] =
+				lut->ogain_lut[i] =
 					oo_y_lut_bypass[i];
 			else if (output_mode == DOLBY_VISION_OUTPUT_MODE_IPT ||
 			output_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL)
-				hdr_lut_param.ogain_lut[i] =
+				lut->ogain_lut[i] =
 					oo_y_lut_bypass[i];
 			if (i < HDR2_EOTF_LUT_SIZE)
-				hdr_lut_param.eotf_lut[i] = eo_y_lut_pq[i];
+				lut->eotf_lut[i] = eo_y_lut_pq[i];
 			if (i < HDR2_CGAIN_LUT_SIZE)
-				hdr_lut_param.cgain_lut[i] =
+				lut->cgain_lut[i] =
 					cgain_lut0[i] - 1;
 		}
 		//pr_info("\t oo_gain = %lld of 512\n",
-		//	hdr_lut_param.ogain_lut[0]);
-		hdr_lut_param.lut_on = LUT_ON;
-		hdr_lut_param.bitdepth = bit_depth;
-		hdr_lut_param.cgain_en = LUT_ON;
-		hdr_lut_param.hist_en = LUT_ON;
+		//	lut->ogain_lut[0]);
+		lut->lut_on = LUT_ON;
+		lut->bitdepth = bit_depth;
+		lut->cgain_en = LUT_ON;
+		lut->hist_en = LUT_ON;
 	} else if (hdr_process_select & HDR_HLG) {
 		for (i = 0; i < HDR2_OETF_LUT_SIZE; i++) {
-			hdr_lut_param.oetf_lut[i]  = oe_y_lut_hlg[i];
-			hdr_lut_param.ogain_lut[i] = oo_y_lut_hdr_hlg[i];
+			lut->oetf_lut[i]  = oe_y_lut_hlg[i];
+			lut->ogain_lut[i] = oo_y_lut_hdr_hlg[i];
 			if (i < HDR2_EOTF_LUT_SIZE)
-				hdr_lut_param.eotf_lut[i] = eo_y_lut_pq[i];
+				lut->eotf_lut[i] = eo_y_lut_pq[i];
 			if (i < HDR2_CGAIN_LUT_SIZE)
-				hdr_lut_param.cgain_lut[i] = cgain_lut1[i] - 1;
+				lut->cgain_lut[i] = cgain_lut1[i] - 1;
 		}
 		//pr_info("\t oo_gain = %lld of 512\n",
-		//	hdr_lut_param.ogain_lut[0]);
-		hdr_lut_param.lut_on = LUT_ON;
-		hdr_lut_param.bitdepth = bit_depth;
-		hdr_lut_param.cgain_en = LUT_OFF;
-		hdr_lut_param.hist_en = LUT_ON;
+		//	lut->ogain_lut[0]);
+		lut->lut_on = LUT_ON;
+		lut->bitdepth = bit_depth;
+		lut->cgain_en = LUT_OFF;
+		lut->hist_en = LUT_ON;
 	} else if (hdr_process_select & CUVA_HLG) {
 		for (i = 0; i < HDR2_OETF_LUT_SIZE; i++) {
-			hdr_lut_param.oetf_lut[i]  = oe_y_lut_hlg[i];
-			hdr_lut_param.ogain_lut[i] = oo_y_lut_hdr_hlg[i];
+			lut->oetf_lut[i]  = oe_y_lut_hlg[i];
+			lut->ogain_lut[i] = oo_y_lut_hdr_hlg[i];
 			if (i < HDR2_EOTF_LUT_SIZE)
-				hdr_lut_param.eotf_lut[i] = eo_y_lut_pq[i];
+				lut->eotf_lut[i] = eo_y_lut_pq[i];
 			if (i < HDR2_CGAIN_LUT_SIZE)
-				hdr_lut_param.cgain_lut[i] = cgain_lut1[i] - 1;
+				lut->cgain_lut[i] = cgain_lut1[i] - 1;
 		}
 		//pr_info("\t oo_gain = %lld of 512\n",
-		//	hdr_lut_param.ogain_lut[0]);
-		hdr_lut_param.lut_on = LUT_ON;
-		hdr_lut_param.bitdepth = bit_depth;
-		hdr_lut_param.cgain_en = LUT_OFF;
-		hdr_lut_param.hist_en = LUT_ON;
+		//	lut->ogain_lut[0]);
+		lut->lut_on = LUT_ON;
+		lut->bitdepth = bit_depth;
+		lut->cgain_en = LUT_OFF;
+		lut->hist_en = LUT_ON;
 	} else if (hdr_process_select & HDR_CUVA) {
 		for (i = 0; i < HDR2_OETF_LUT_SIZE; i++) {
-			hdr_lut_param.oetf_lut[i]  = oe_y_lut_hlg[i];
-			hdr_lut_param.ogain_lut[i] = oo_y_lut_hdr_hlg[i];
+			lut->oetf_lut[i]  = oe_y_lut_hlg[i];
+			lut->ogain_lut[i] = oo_y_lut_hdr_hlg[i];
 			if (i < HDR2_EOTF_LUT_SIZE)
-				hdr_lut_param.eotf_lut[i] = eo_y_lut_pq[i];
+				lut->eotf_lut[i] = eo_y_lut_pq[i];
 			if (i < HDR2_CGAIN_LUT_SIZE)
-				hdr_lut_param.cgain_lut[i] = cgain_lut1[i] - 1;
+				lut->cgain_lut[i] = cgain_lut1[i] - 1;
 		}
 		//pr_info("\t oo_gain = %lld of 512\n",
-		//	hdr_lut_param.ogain_lut[0]);
-		hdr_lut_param.lut_on = LUT_ON;
-		hdr_lut_param.bitdepth = bit_depth;
-		hdr_lut_param.cgain_en = LUT_OFF;
-		hdr_lut_param.hist_en = LUT_ON;
+		//	lut->ogain_lut[0]);
+		lut->lut_on = LUT_ON;
+		lut->bitdepth = bit_depth;
+		lut->cgain_en = LUT_OFF;
+		lut->hist_en = LUT_ON;
 	} else if (hdr_process_select & HDR_CUVA) {
 		for (i = 0; i < HDR2_OETF_LUT_SIZE; i++) {
-			hdr_lut_param.oetf_lut[i]  = oe_y_lut_hlg[i];
-			hdr_lut_param.ogain_lut[i] = oo_y_lut_hdr_hlg[i];
+			lut->oetf_lut[i]  = oe_y_lut_hlg[i];
+			lut->ogain_lut[i] = oo_y_lut_hdr_hlg[i];
 			if (i < HDR2_EOTF_LUT_SIZE)
-				hdr_lut_param.eotf_lut[i] = eo_y_lut_pq[i];
+				lut->eotf_lut[i] = eo_y_lut_pq[i];
 			if (i < HDR2_CGAIN_LUT_SIZE)
-				hdr_lut_param.cgain_lut[i] = cgain_lut1[i] - 1;
+				lut->cgain_lut[i] = cgain_lut1[i] - 1;
 		}
 		//pr_info("\t oo_gain = %lld of 512\n",
-		//	hdr_lut_param.ogain_lut[0]);
-		hdr_lut_param.lut_on = LUT_ON;
-		hdr_lut_param.bitdepth = bit_depth;
-		hdr_lut_param.cgain_en = LUT_OFF;
-		hdr_lut_param.hist_en = LUT_ON;
+		//	lut->ogain_lut[0]);
+		lut->lut_on = LUT_ON;
+		lut->bitdepth = bit_depth;
+		lut->cgain_en = LUT_OFF;
+		lut->hist_en = LUT_ON;
 	} else if (hdr_process_select & SDR_GMT_CONVERT) {
 		for (i = 0; i < HDR2_OETF_LUT_SIZE; i++) {
-			hdr_lut_param.oetf_lut[i]  = oe_y_lut_sdr[i];
-			hdr_lut_param.ogain_lut[i] = oo_y_lut_bypass[i];
+			lut->oetf_lut[i]  = oe_y_lut_sdr[i];
+			lut->ogain_lut[i] = oo_y_lut_bypass[i];
 			if (i < HDR2_EOTF_LUT_SIZE)
-				hdr_lut_param.eotf_lut[i] =
+				lut->eotf_lut[i] =
 					eo_y_lut_sdr[i];
 			if (i < HDR2_CGAIN_LUT_SIZE)
-				hdr_lut_param.cgain_lut[i] =
+				lut->cgain_lut[i] =
 					cgain_lut_bypass[i] - 1;
 		}
-		hdr_lut_param.lut_on = LUT_ON;
-		hdr_lut_param.bitdepth = bit_depth;
-		hdr_lut_param.cgain_en = LUT_ON;
+		lut->lut_on = LUT_ON;
+		lut->bitdepth = bit_depth;
+		lut->cgain_en = LUT_ON;
 	} else {
 		return hdr_process_select;
 	}
 #ifdef HDR2_PRINT
 	pr_info("hdr: oo_gain %d = %lld-%lld-%lld, c_gain %d = %lld-%lld-%lld\n",
-		hdr_lut_param.lut_on,
-		hdr_lut_param.ogain_lut[0], hdr_lut_param.ogain_lut[74],
-		hdr_lut_param.ogain_lut[148],
-		hdr_lut_param.cgain_en,
-		hdr_lut_param.cgain_lut[0], hdr_lut_param.cgain_lut[32],
-		hdr_lut_param.cgain_lut[64]);
+		lut->lut_on,
+		lut->ogain_lut[0], lut->ogain_lut[74],
+		lut->ogain_lut[148],
+		lut->cgain_en,
+		lut->cgain_lut[0], lut->cgain_lut[32],
+		lut->cgain_lut[64]);
 #endif
 	/*mtx parameters*/
 	/* default matrix config */
@@ -3199,22 +3212,120 @@ enum hdr_process_sel hdr_func(
 
 	set_hdr_matrix(module_sel, HDR_IN_MTX, &hdr_mtx_param, NULL);
 
-	set_eotf_lut(module_sel, &hdr_lut_param);
+	set_eotf_lut(module_sel, lut);
 
 	set_hdr_matrix(module_sel, HDR_GAMUT_MTX, &hdr_mtx_param, NULL);
 
-	set_ootf_lut(module_sel, &hdr_lut_param);
+	set_ootf_lut(module_sel, lut);
 
-	set_oetf_lut(module_sel, &hdr_lut_param);
+	set_oetf_lut(module_sel, lut);
 
 	set_hdr_matrix(module_sel, HDR_OUT_MTX, &hdr_mtx_param, NULL);
 
-	set_c_gain(module_sel, &hdr_lut_param);
+	set_c_gain(module_sel, lut);
 
-	hdr_hist_config(module_sel, &hdr_lut_param);
+	hdr_hist_config(module_sel, lut);
 
 	return hdr_process_select;
 }
+
+/* OSD1 is shared by VD1 and VD2. Keep the last command selected by native
+ * policy before applying the PQ override. A path which emits no command
+ * leaves the shared OSD policy in place.
+ */
+static u32 osd_hdr_process;
+static bool osd_hdr_submitted;
+static bool osd_hdr_submitted_bypass;
+
+#ifndef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
+static DEFINE_SPINLOCK(osd_hdr_lock);
+
+static bool dolby_vision_lock_native_osd(unsigned long *flags)
+{
+	spin_lock_irqsave(&osd_hdr_lock, *flags);
+	return true;
+}
+
+static void dolby_vision_unlock_native_osd(unsigned long flags)
+{
+	spin_unlock_irqrestore(&osd_hdr_lock, flags);
+}
+#endif
+
+static enum hdr_process_sel hdr_osd_submit(struct vinfo_s *vinfo,
+					   struct matrix_s *gmt_mtx, bool bypass)
+{
+	u32 process = osd_hdr_process;
+
+	if (READ_ONCE(disable_flush_flag))
+		return process;
+
+	/* Kodi's PQ pixels already use BT.2020. Keep the format conversion
+	 * for video blend and bypass the SDR transfer and gamut conversion.
+	 */
+	if (bypass)
+		process = HDR_BYPASS | RGB_OSD;
+	process = hdr_program(OSD1_HDR, process, vinfo, gmt_mtx);
+	WRITE_ONCE(osd_hdr_submitted_bypass, bypass);
+	WRITE_ONCE(osd_hdr_submitted, true);
+	return process;
+}
+
+enum hdr_process_sel hdr_func(enum hdr_module_sel module_sel,
+			      u32 hdr_process_select, struct vinfo_s *vinfo,
+			      struct matrix_s *gmt_mtx)
+{
+	unsigned long flags;
+
+	if (module_sel != OSD1_HDR) {
+		if (READ_ONCE(disable_flush_flag))
+			return hdr_process_select;
+		return hdr_program(module_sel, hdr_process_select, vinfo, gmt_mtx);
+	}
+
+	if (!dolby_vision_lock_native_osd(&flags))
+		return hdr_process_select;
+	WRITE_ONCE(osd_hdr_process, hdr_process_select);
+	WRITE_ONCE(osd_hdr_submitted, false);
+	hdr_process_select = hdr_osd_submit(vinfo, gmt_mtx, READ_ONCE(osd_pq_bypass));
+	dolby_vision_unlock_native_osd(flags);
+	return hdr_process_select;
+}
+
+/* Dolby holds dv_output_lock for its explicit entry and teardown writes. */
+void hdr_osd_off(void)
+{
+	if (!READ_ONCE(disable_flush_flag))
+		hdr_program(OSD1_HDR, HDR_BYPASS, get_current_vinfo(), NULL);
+}
+
+void hdr_osd_invalidate(void)
+{
+	WRITE_ONCE(osd_hdr_submitted, false);
+}
+
+void amvecm_osd_hdr_on_vs(void)
+{
+	struct vinfo_s *vinfo;
+	unsigned long flags;
+	bool bypass;
+
+	if (!READ_ONCE(osd_hdr_process) ||
+	    (READ_ONCE(osd_hdr_submitted) &&
+	     READ_ONCE(osd_hdr_submitted_bypass) == READ_ONCE(osd_pq_bypass)))
+		return;
+
+	if (!dolby_vision_lock_native_osd(&flags))
+		return;
+
+	vinfo = get_current_vinfo();
+	bypass = READ_ONCE(osd_pq_bypass);
+	if (vinfo && vinfo->mode != VMODE_NULL && vinfo->mode != VMODE_INVALID &&
+	    (!osd_hdr_submitted || osd_hdr_submitted_bypass != bypass))
+		hdr_osd_submit(vinfo, NULL, bypass);
+	dolby_vision_unlock_native_osd(flags);
+}
+EXPORT_SYMBOL(amvecm_osd_hdr_on_vs);
 
 u32 hdr_set(u32 module_sel, u32 hdr_process_select)
 {

@@ -209,6 +209,8 @@ int parse_sei_and_meta_ext(
 void dolby_vision_clear_buf(void);
 
 #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
+bool dolby_vision_lock_native_osd(unsigned long *flags);
+void dolby_vision_unlock_native_osd(unsigned long flags);
 int dv_hdr10_l1_want_dw_mode(u32 signal_type, int w, int h, u32 frame_dur,
 			     bool is_el, bool is_duallayer);
 u32 dv_hdr10_l1_session_begin(void);

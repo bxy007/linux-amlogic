@@ -587,6 +587,7 @@ extern int amvecm_on_vs(
 	unsigned int cm_in_w,
 	unsigned int cm_in_h,
 	enum vd_path_e vd_path);
+void amvecm_osd_hdr_on_vs(void);
 void refresh_on_vs(struct vframe_s *vf, struct vframe_s *rpt_vf);
 extern void pc_mode_process(void);
 extern void pq_user_latch_process(void);
