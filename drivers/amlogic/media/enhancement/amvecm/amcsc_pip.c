@@ -22,6 +22,7 @@
 #include <linux/amlogic/media/video_sink/video_signal_notify.h>
 #include <linux/amlogic/media/video_sink/video.h>
 #include "arch/vpp_regs.h"
+#include <uapi/linux/amlogic/amdolby_vision_uapi.h>
 #include "amcsc.h"
 #include "set_hdr2_v0.h"
 #include "hdr/am_hdr10_plus.h"
@@ -162,7 +163,7 @@ void hdr_proc(
 int hdr_policy_process(
 	struct vinfo_s *vinfo,
 	enum hdr_type_e *source_format,
-	enum vd_path_e vd_path)
+	enum vd_path_e vd_path, bool original)
 {
 	int change_flag = 0;
 	enum vd_path_e oth_path =
@@ -174,8 +175,11 @@ int hdr_policy_process(
 	int dv_format = 0;
 	bool hdr10_plus_support	=
 		sink_hdr_support(vinfo) & HDRP_SUPPORT;
-	bool cuva_support	=
-		sink_hdr_support(vinfo) & CUVA_SUPPORT;
+	bool cuva_support = (sink_hdr_support(vinfo) & CUVA_SUPPORT) &&
+		vinfo->hdr_info.cuva_info.rx_mode_sup && vinfo->vout_device &&
+		vinfo->vout_device->fresh_tx_cuva_hdr_vs_emds &&
+		vinfo->vout_device->cuva_native_available &&
+		vinfo->vout_device->cuva_native_available();
 
 	tx_hdr10_plus_support = hdr10_plus_support;
 
@@ -193,7 +197,28 @@ int hdr_policy_process(
 	pr_csc(4, "am_vecm: cur_hdr_policy=%d, vd_path=%d, get_hdr_module_status(vd_path)=%d, source_format[vd_path]=%d, target_format[VD1_PATH]=%d, sink_hdr_support(vinfo)=%d, is_video_layer_on(VD2_PATH)=%d\n",
 		cur_hdr_policy, vd_path, get_hdr_module_status(vd_path), source_format[vd_path], target_format[VD1_PATH], sink_hdr_support(vinfo), is_video_layer_on(VD2_PATH));
 
-	if (get_hdr_module_status(vd_path) != HDR_MODULE_ON &&
+	if (original && (source_format[vd_path] == HDRTYPE_HDR10 ||
+			 source_format[vd_path] == HDRTYPE_HLG ||
+			 source_format[vd_path] == HDRTYPE_HDR10PLUS ||
+			 source_format[vd_path] == HDRTYPE_CUVA_HDR ||
+			 source_format[vd_path] == HDRTYPE_CUVA_HLG)) {
+		bool hlg = source_format[vd_path] == HDRTYPE_HLG ||
+			source_format[vd_path] == HDRTYPE_CUVA_HLG;
+
+		hdr_process_mode[vd_path] = PROC_BYPASS;
+		hlg_process_mode[vd_path] = PROC_BYPASS;
+		hdr10_plus_process_mode[vd_path] = PROC_BYPASS;
+		cuva_hdr_process_mode[vd_path] = PROC_BYPASS;
+		cuva_hlg_process_mode[vd_path] = PROC_BYPASS;
+		target_format[vd_path] = hlg ? BT2020_HLG : BT2020_PQ;
+		if (!is_video_layer_on(oth_path)) {
+			if (source_format[vd_path] == HDRTYPE_HDR10PLUS && hdr10_plus_support)
+				target_format[vd_path] = BT2020_PQ_DYNAMIC;
+			else if (cuva_support && (source_format[vd_path] == HDRTYPE_CUVA_HDR ||
+						 source_format[vd_path] == HDRTYPE_CUVA_HLG))
+				target_format[vd_path] = BT2020YUV_BT2020RGB_CUVA;
+		}
+	} else if (get_hdr_module_status(vd_path) != HDR_MODULE_ON &&
 	   cur_hdr_policy != 2) {
 		/* hdr module off or bypass */
 		sdr_process_mode[vd_path] = PROC_BYPASS;
@@ -262,6 +287,17 @@ int hdr_policy_process(
 			cuva_hdr_process_mode[vd_path] = PROC_BYPASS;
 			cuva_hlg_process_mode[vd_path] = PROC_BYPASS;
 			target_format[vd_path] = BT2020YUV_BT2020RGB_CUVA;
+		} else if ((source_format[vd_path] == HDRTYPE_CUVA_HLG) && !cuva_support) {
+			if (sink_hdr_support(vinfo) & HLG_SUPPORT) {
+				cuva_hlg_process_mode[vd_path] = PROC_BYPASS;
+				target_format[vd_path] = BT2020_HLG;
+			} else if (sink_hdr_support(vinfo) & HDR_SUPPORT) {
+				cuva_hlg_process_mode[vd_path] = PROC_HLG_TO_HDR;
+				target_format[vd_path] = BT2020_PQ;
+			} else {
+				cuva_hlg_process_mode[vd_path] = PROC_HLG_TO_SDR;
+				target_format[vd_path] = BT709;
+			}
 		} else if ((source_format[vd_path] == HDRTYPE_CUVA_HDR) &&
 			hdr10_plus_support) {
 			cuva_hdr_process_mode[vd_path] = PROC_CUVA_TO_HDR;
@@ -270,7 +306,7 @@ int hdr_policy_process(
 			(sink_hdr_support(vinfo)
 			& HDR_SUPPORT)) {
 			cuva_hdr_process_mode[vd_path] = PROC_CUVA_TO_HDR;
-			target_format[vd_path] = BT2020;
+			target_format[vd_path] = BT2020_PQ;
 		} else if ((source_format[vd_path] == HDRTYPE_CUVA_HDR) &&
 			(sink_hdr_support(vinfo)
 			& HLG_SUPPORT)) {
@@ -619,6 +655,20 @@ int hdr_policy_process(
 				}
 				break;
 			case HDRTYPE_CUVA_HLG:
+				if (cuva_support && !is_video_layer_on(oth_path)) {
+					cuva_hlg_process_mode[vd_path] = PROC_BYPASS;
+					target_format[vd_path] = BT2020YUV_BT2020RGB_CUVA;
+				} else if (sink_hdr_support(vinfo) & HLG_SUPPORT) {
+					cuva_hlg_process_mode[vd_path] = PROC_BYPASS;
+					target_format[vd_path] = BT2020_HLG;
+				} else if (sink_hdr_support(vinfo) & HDR_SUPPORT) {
+					cuva_hlg_process_mode[vd_path] = PROC_HLG_TO_HDR;
+					target_format[vd_path] = BT2020_PQ;
+				} else {
+					cuva_hlg_process_mode[vd_path] = PROC_HLG_TO_SDR;
+					target_format[vd_path] = BT709;
+				}
+				break;
 			case HDRTYPE_CUVA_HDR:
 				/* source cuva */
 				if (cuva_support &&
@@ -1329,13 +1379,11 @@ void hdmi_packet_process(
 		/* continue */
 	}
 
-	/* Output-format caches may already have been reset by a GUI/mode change.
-	 * Explicitly release native EMP for every non-CUVA target before an early
-	 * return; the transmitter makes an inactive release a no-op.
-	 */
-	if (target_format[vd_path] != BT2020YUV_BT2020RGB_CUVA &&
-	    vdev->fresh_tx_cuva_hdr_vs_emds)
-		vdev->fresh_tx_cuva_hdr_vs_emds(NULL);
+	/* Retire an outgoing vendor packet before handing the TX to its new owner. */
+	amvecm_retire_dynamic_hdr(vinfo,
+		target_format[vd_path] == BT2020_PQ_DYNAMIC ? AMDV_DYN_FMT_HDR10PLUS :
+		target_format[vd_path] == BT2020YUV_BT2020RGB_CUVA ?
+			AMDV_DYN_FMT_VIVID : AMDV_DYN_FMT_NONE);
 
 	if ((target_format[vd_path] == cur_output_format) &&
 	    (cur_output_format != BT2020_PQ_DYNAMIC) &&
@@ -1344,42 +1392,6 @@ void hdmi_packet_process(
 	     !(signal_change_flag & SIG_PRI_INFO)))
 		return;
 
-	/* clean hdr10plus packet when switch to others */
-	if ((target_format[vd_path] != BT2020_PQ_DYNAMIC)
-	&& (cur_output_format == BT2020_PQ_DYNAMIC)) {
-		if (get_hdr10_plus_pkt_delay()) {
-			update_hdr10_plus_pkt(false,
-				(void *)NULL,
-				(void *)NULL);
-		} else if (vdev->fresh_tx_hdr10plus_pkt)
-			vdev->fresh_tx_hdr10plus_pkt(0,
-				hdmitx_hdr10plus_param);
-		pr_csc(4, "am_vecm: vd%d hdmi clean hdr10+ pkt\n",
-			vd_path + 1);
-	}
-
-	/* clean cuva packet when switch to others */
-	if ((target_format[vd_path] != BT2020YUV_BT2020RGB_CUVA) &&
-		(cur_output_format == BT2020YUV_BT2020RGB_CUVA)) {
-		if (get_cuva_pkt_delay()) {
-			update_cuva_pkt(false,
-				(void *)NULL,
-				(void *)NULL,
-				(void *)NULL);
-		} else if (vdev->fresh_tx_cuva_hdr_vsif &&
-			vdev->fresh_tx_cuva_hdr_vs_emds) {
-			if (!vinfo->hdr_info.cuva_info.rx_mode_sup &&
-			    vinfo->hdr_info.cuva_info.monitor_mode_sup == 1) {
-				vdev->fresh_tx_cuva_hdr_vsif(
-					NULL);
-			} else {
-				vdev->fresh_tx_cuva_hdr_vs_emds(
-					NULL);
-			}
-		}
-		pr_csc(4, "am_vecm: vd%d hdmi clean cuva pkt\n",
-			vd_path + 1);
-	}
 
 	if (output_format != target_format[vd_path]) {
 		pr_csc(4,
@@ -1732,7 +1744,25 @@ void video_post_process(
 			hdr_proc(vf, OSD1_HDR, SDR_CUVA, vinfo, NULL);
 		}
 		break;
-	case HDRTYPE_CUVA_HLG:
+	case HDRTYPE_CUVA_HLG: {
+		enum hdr_module_sel module = vd_path == VD1_PATH ? VD1_HDR : VD2_HDR;
+
+		if (vd_path == VD2_PATH && is_dolby_vision_on()) {
+			hdr_proc(vf, module, HLG_IPT, vinfo, NULL);
+		} else if (target_format[vd_path] == BT2020YUV_BT2020RGB_CUVA) {
+			hdr_proc(vf, module, CUVA_BYPASS, vinfo, NULL);
+		} else if (cuva_hlg_process_mode[vd_path] == PROC_HLG_TO_HDR) {
+			hdr_proc(vf, module, HLG_HDR, vinfo, NULL);
+			hdr_proc(vf, OSD1_HDR, SDR_HDR, vinfo, NULL);
+		} else if (cuva_hlg_process_mode[vd_path] == PROC_HLG_TO_SDR) {
+			hdr_proc(vf, module, HLG_SDR, vinfo, NULL);
+			hdr_proc(vf, OSD1_HDR, HDR_BYPASS, vinfo, NULL);
+		} else {
+			hdr_proc(vf, module, HLG_BYPASS, vinfo, NULL);
+			hdr_proc(vf, OSD1_HDR, SDR_HLG, vinfo, NULL);
+		}
+		break;
+	}
 	case HDRTYPE_CUVA_HDR:
 		if (vd_path == VD2_PATH && is_dolby_vision_on()) {
 			hdr_proc(vf, VD2_HDR, CUVA_IPT, vinfo, NULL);
@@ -1840,7 +1870,7 @@ void video_post_process(
 	}
 	if (cur_cuva_hlg_process_mode[vd_path] !=
 		cuva_hlg_process_mode[vd_path]) {
-		if (cur_source_format[vd_path] == HDRTYPE_CUVA_HDR)
+		if (cur_source_format[vd_path] == HDRTYPE_CUVA_HLG)
 			pr_csc(1,
 				"am_vecm: vd%d: cuva_hlg_process_mode %d to %d\n",
 				vd_path + 1,

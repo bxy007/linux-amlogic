@@ -209,6 +209,15 @@ int parse_sei_and_meta_ext(
 void dolby_vision_clear_buf(void);
 
 #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
+bool amdv_hdr_has_policy(const struct vframe_s *vf);
+bool amdv_hdr_wait_wire(struct vframe_s *vf);
+void amdv_hdr_latch_frame(const struct vframe_s *vf);
+int amdv_get_bypass_selected_dyn_format(struct vframe_s *vf);
+bool amdv_hdr_original_route(struct vframe_s *vf);
+u32 amdv_hdr_copy_t35(struct vframe_s *vf, u8 family, u8 *out, u32 cap);
+bool amdv_hdr_allow_el(struct vframe_s *vf);
+void amdv_hdr_hold_el(struct vframe_s *vf);
+void amdv_hdr_session_reset(u32 cookie, u32 epoch);
 bool dolby_vision_lock_native_osd(unsigned long *flags);
 void dolby_vision_unlock_native_osd(unsigned long flags);
 int dv_hdr10_l1_want_dw_mode(u32 signal_type, int w, int h, u32 frame_dur,
@@ -221,6 +230,21 @@ bool dv_hdr10_l1_analyze_vframe(struct vframe_s *vf, u32 session_id,
 				bool backlogged);
 void dv_hdr10_l1_reset(void);
 #else
+static inline int amdv_get_bypass_selected_dyn_format(struct vframe_s *vf)
+{
+	return -ENOENT;
+}
+static inline bool amdv_hdr_original_route(struct vframe_s *vf)
+{
+	return false;
+}
+static inline u32 amdv_hdr_copy_t35(struct vframe_s *vf, u8 family, u8 *out, u32 cap)
+{
+	return 0;
+}
+static inline void amdv_hdr_session_reset(u32 cookie, u32 epoch)
+{
+}
 static inline int dv_hdr10_l1_want_dw_mode(u32 signal_type, int w, int h,
 					   u32 frame_dur,
 					   bool is_el, bool is_duallayer)

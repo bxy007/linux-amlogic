@@ -27,13 +27,166 @@
 
 enum amdv_meta_source_kind {
 	AMDV_META_SRC_NONE              = 0,
-	AMDV_META_SRC_NATIVE_DV         = 1, /* Reserved for Phase 2 */
+	AMDV_META_SRC_NATIVE_DV         = 1,
 	AMDV_META_SRC_HDR10_SYNTH       = 2,
 	AMDV_META_SRC_HDR10_LEGACY_VS10 = 3,
-	AMDV_META_SRC_HDR10PLUS_VS10    = 4, /* Reserved for Phase 2 */
-	AMDV_META_SRC_VIVID_VS10        = 5, /* Reserved for Phase 2 */
-	AMDV_META_SRC_SDR_VS10          = 6, /* Reserved for Phase 2 */
-	AMDV_META_SRC_HLG_VS10          = 7, /* Reserved for Phase 2 */
+	AMDV_META_SRC_HDR10PLUS_VS10    = 4,
+	AMDV_META_SRC_VIVID_VS10        = 5,
+	AMDV_META_SRC_VIVID_PQ_VS10     = 5,
+	AMDV_META_SRC_SDR_VS10          = 6,
+	AMDV_META_SRC_HLG_VS10          = 7,
+	AMDV_META_SRC_VIVID_HLG_VS10    = 8,
+};
+
+#define AMDV_HDR_POLICY_VERSION 1U
+
+enum amdv_dyn_hdr_format {
+	AMDV_DYN_FMT_NONE      = 0,
+	AMDV_DYN_FMT_DOVI      = 1,
+	AMDV_DYN_FMT_HDR10PLUS = 2,
+	AMDV_DYN_FMT_VIVID     = 3,
+};
+
+#define AMDV_DYN_MASK_DOVI      (1U << 0)
+#define AMDV_DYN_MASK_HDR10PLUS (1U << 1)
+#define AMDV_DYN_MASK_VIVID     (1U << 2)
+
+enum amdv_vs10_action_override {
+	AMDV_VS10_OVERRIDE_NONE     = 0,
+	AMDV_VS10_OVERRIDE_ORIGINAL = 1,
+	AMDV_VS10_OVERRIDE_SDR      = 2,
+	AMDV_VS10_OVERRIDE_HDR10    = 3,
+	AMDV_VS10_OVERRIDE_DV       = 4,
+};
+
+/* Saved targets and *_vs10_mode in amdv_hdr_state_snapshot. */
+enum amdv_hdr_target {
+	AMDV_TARGET_IPT       = 0,
+	AMDV_TARGET_DV        = 1,
+	AMDV_TARGET_HDR10     = 2,
+	AMDV_TARGET_SDR10     = 3,
+	AMDV_TARGET_SDR8      = 4,
+	AMDV_TARGET_ORIGINAL  = 5,
+	AMDV_TARGET_PENDING   = 255,
+};
+
+/* Special VS10 target value for Vivid PQ/HLG migrated from legacy hdrvivid.convert=Off:
+ * prefer native Vivid RX when supported by the sink, otherwise follow base HDR target
+ * (vs10.hdr10 for PQ Vivid, vs10.hdrhlg for HLG Vivid).
+ */
+#define AMDV_VIVID_TARGET_FOLLOW_BASE 6U
+
+/* Ignore this dynamic format when selecting the frame's output route. */
+#define AMDV_DYN_TARGET_DISCARD_METADATA 7U
+
+/* struct amdv_hdr_policy_config.flags */
+#define AMDV_POLICY_F_UPDATE_TARGETS  (1U << 0)
+#define AMDV_POLICY_F_UPDATE_PRIORITY (1U << 1)
+#define AMDV_POLICY_F_UPDATE_PEAK_SRC (1U << 2)
+#define AMDV_POLICY_F_UPDATE_OVERRIDE (1U << 3)
+#define AMDV_POLICY_F_UPDATE_RX_CAPS  (1U << 4)
+#define AMDV_POLICY_F_UPDATE_L1_MODE  (1U << 5)
+#define AMDV_POLICY_F_RELEASE         (1U << 6)
+/* Require acknowledgement of the transport plan before changing routes. */
+#define AMDV_POLICY_F_PREPARE_WIRE    (1U << 7)
+#define AMDV_POLICY_F_UPDATE_SOURCE  (1U << 8)
+
+/* struct amdv_hdr_policy_config.rx_caps */
+#define AMDV_RX_CAP_DV_STD    (1U << 0)
+#define AMDV_RX_CAP_DV_LL     (1U << 1)
+#define AMDV_RX_CAP_HDR_PQ    (1U << 2)
+#define AMDV_RX_CAP_HLG       (1U << 3)
+#define AMDV_RX_CAP_HDR10PLUS (1U << 4)
+#define AMDV_RX_CAP_VIVID     (1U << 5)
+
+struct amdv_hdr_policy_config {
+	__u32 version;
+	__u32 flags;
+	__u32 session_cookie;
+	/* Zero follows the decoder across seeks. Otherwise match this epoch. */
+	__u32 session_epoch;
+	__u8  target_sdr8;
+	__u8  target_sdr10;
+	__u8  target_hdr10;
+	__u8  target_hdr10plus;
+	__u8  target_hlg;
+	__u8  target_dv;
+	__u8  target_vivid_pq;
+	__u8  target_vivid_hlg;
+	__u8  priority1;
+	__u8  priority2;
+	__u8  hdr10plus_peak_source;
+	__u8  action_override;
+	__u8  rx_caps;
+	__u8  hdr10_dynamic_l1;
+	__u8  source_formats;
+	__u8  reserved;
+};
+
+enum amdv_fallback_reason {
+	AMDV_FB_NONE                   = 0,
+	AMDV_FB_STATIC_HDR10_NO_RX     = 1,
+	AMDV_FB_STATIC_HLG_NO_RX       = 2,
+	AMDV_FB_P84_UNSUPPORTED_BLOB   = 3,
+	AMDV_FB_METADATA_PARSE_ERR     = 4,
+	AMDV_FB_ORIGINAL_UNAVAILABLE   = 5,
+	AMDV_FB_OUTPUT_UNAVAILABLE     = 6,
+};
+
+/* struct amdv_hdr_state_snapshot.available_actions_mask */
+#define AMDV_ACTION_MASK_ORIGINAL (1U << 0)
+#define AMDV_ACTION_MASK_SDR      (1U << 1)
+#define AMDV_ACTION_MASK_HDR10    (1U << 2)
+#define AMDV_ACTION_MASK_DV       (1U << 3)
+
+/* struct amdv_hdr_state_snapshot.policy_caps */
+#define AMDV_HDR_POLICY_CAP_DISCARD_METADATA (1U << 0)
+
+struct amdv_hdr_state_snapshot {
+	__u32 version;
+	__u32 struct_size;
+	__u32 policy_generation;
+	__u32 state_generation;
+	__u32 session_cookie;
+	__u32 session_epoch;
+	__aligned_u64 frame_id;
+	__u32 output_generation;
+	__u32 output_meta_seq;
+	__u8  raw_dyn_mask;
+	__u8  transfer_characteristic;
+	__u8  selected_dyn_format;
+	__u8  effective_vs10_mode;
+	__u8  pending_vs10_mode;
+	__u8  committed_vs10_mode;
+	__u8  available_actions_mask;
+	__u8  selected_action;
+	__u8  action_override;
+	__u8  fallback_reason;
+	__u8  native_passthrough_active;
+	__u8  priority1;
+	__u8  priority2;
+	__u8  hdr10plus_peak_source;
+	__u16 policy_caps;
+};
+
+#define AMDV_HDR_WIRE_VERSION 1U
+#define AMDV_HDR_WIRE_F_HDR10PLUS (1U << 0)
+#define AMDV_HDR_WIRE_F_APPROVED  (1U << 1)
+#define AMDV_HDR_WIRE_F_COMMITTED (1U << 2)
+#define AMDV_HDR_WIRE_F_REJECT    (1U << 3)
+/* Kodi completed a modeset. Re-emit native packets for the held frame. */
+#define AMDV_HDR_WIRE_F_REPLAY    (1U << 4)
+
+struct amdv_hdr_wire_request {
+	__u32 version;
+	__u32 session_cookie;
+	__u32 session_epoch;
+	__u32 policy_generation;
+	__u32 token;
+	__u8 mode;
+	__u8 family;
+	__u8 transfer;
+	__u8 flags;
 };
 
 enum amdv_cm_version_kind {
@@ -79,5 +232,13 @@ struct amdv_output_meta_snapshot {
 
 #define AMDV_IOC_GET_OUTPUT_META \
 	_IOR(AMDV_IOC_MAGIC, 0x01, struct amdv_output_meta_snapshot)
+#define AMDV_IOC_SET_HDR_POLICY \
+	_IOW(AMDV_IOC_MAGIC, 0x02, struct amdv_hdr_policy_config)
+#define AMDV_IOC_GET_HDR_STATE \
+	_IOR(AMDV_IOC_MAGIC, 0x03, struct amdv_hdr_state_snapshot)
+#define AMDV_IOC_GET_HDR_WIRE \
+	_IOR(AMDV_IOC_MAGIC, 0x04, struct amdv_hdr_wire_request)
+#define AMDV_IOC_ACK_HDR_WIRE \
+	_IOW(AMDV_IOC_MAGIC, 0x05, struct amdv_hdr_wire_request)
 
 #endif /* _UAPI_AMLOGIC_AMDOLBY_VISION_UAPI_H */

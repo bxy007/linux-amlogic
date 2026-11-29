@@ -55,6 +55,17 @@ static inline bool av1_aux_is_hdr10plus(const struct av1_aux_record *record)
 		!memcmp(record->payload, signature, sizeof(signature));
 }
 
+static inline bool av1_aux_is_cuva(const struct av1_aux_record *record)
+{
+	const u8 *p = record->payload;
+	u32 size = av1_aux_payload_size(record);
+
+	if ((record->type & AV1_AUX_TAG_MASK) != AV1_AUX_T35 || size < 6)
+		return false;
+	return p[0] == 0x26 && p[1] == 0x00 && p[2] == 0x04 &&
+	       p[3] == 0x00 && (p[4] == 0x05 || p[4] == 0x06);
+}
+
 static inline u32 av1_aux_dovi_rpu_size(const struct av1_aux_record *record)
 {
 	static const u8 signature[] = { 0xb5, 0, 0x3b, 0, 0, 8, 0, 0x37, 0xcd, 8 };

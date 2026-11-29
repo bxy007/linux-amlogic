@@ -1211,8 +1211,7 @@ static inline int pip_vf_put(struct vframe_s *vf)
 			return -EFAULT;
 #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
 		if ((glayer_info[0].display_path_id
-			== VFM_PATH_PIP) &&
-			is_dolby_vision_enable())
+			== VFM_PATH_PIP))
 			dolby_vision_vf_put(vf);
 #endif
 		/* video_notify_flag |= VIDEO_NOTIFY_PROVIDER_PUT; */
@@ -1374,8 +1373,7 @@ static inline int video_vf_put(struct vframe_s *vf)
 	if (vf->type & VIDTYPE_DI_PW)
 		put_di_count++;
 #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
-	if (is_dolby_vision_enable())
-		dolby_vision_vf_put(vf);
+	dolby_vision_vf_put(vf);
 #endif
 	video_notify_flag |= VIDEO_NOTIFY_PROVIDER_PUT;
 
@@ -3073,10 +3071,12 @@ static int dolby_vision_need_wait(void)
 {
 	struct vframe_s *vf;
 
-	if (!is_dolby_vision_enable())
-		return 0;
-
 	vf = video_vf_peek();
+	if (amdv_hdr_wait_wire(vf))
+		return 1;
+	if ((!is_dolby_vision_enable() && !amdv_hdr_has_policy(vf)) ||
+	    !amdv_hdr_allow_el(vf))
+		return 0;
 	if (!vf || (dolby_vision_wait_metadata(vf) == 1))
 		return 1;
 	return 0;
@@ -3105,7 +3105,8 @@ static int dvel_swap_frame(struct vframe_s *vf)
 	layer = &vd_layer[0];
 	layer_info = &glayer_info[0];
 
-	if (!is_dolby_vision_enable()) {
+	if (!is_dolby_vision_enable() ||
+	    !amdv_hdr_allow_el(layer->dispbuf)) {
 		if (dvel_status) {
 			//safe_switch_videolayer(1, false, true);
 			dvel_status = false;
@@ -3212,7 +3213,10 @@ struct vframe_s *dvel_toggle_frame(
 {
 	struct vframe_s *toggle_vf = NULL;
 
-	if (!is_dolby_vision_enable()) {
+	amdv_hdr_latch_frame(vf);
+	if (!is_dolby_vision_enable() && !amdv_hdr_has_policy(vf)) {
+		if (new_frame)
+			amdv_hdr_hold_el(vf);
 		cur_dispbuf2 = NULL;
 		dvel_size = 0;
 		dvel_changed = false;
@@ -3222,9 +3226,11 @@ struct vframe_s *dvel_toggle_frame(
 	if (new_frame) {
 		int ret = dolby_vision_update_metadata(vf, false);
 
-		if (!is_dolby_vision_el_disable() ||
-		    for_dolby_vision_certification())
+		if (amdv_hdr_allow_el(vf) && (!is_dolby_vision_el_disable() ||
+		    for_dolby_vision_certification()))
 			cur_dispbuf2 = dolby_vision_vf_peek_el(vf);
+		else
+			cur_dispbuf2 = NULL;
 		if (ret == 0) {
 			/* setting generated for this frame */
 			/* or DOVI in bypass mode */
@@ -3258,7 +3264,11 @@ static void dolby_vision_proc(
 	struct vframe_s *disp_vf;
 	u8 toggle_mode;
 
-	if (is_dolby_vision_enable()) {
+	disp_vf = layer->dispbuf;
+	if (layer->switch_vf && layer->vf_ext && !amdv_hdr_has_policy(disp_vf))
+		disp_vf = layer->vf_ext;
+	amdv_hdr_latch_frame(disp_vf);
+	if (is_dolby_vision_enable() || amdv_hdr_has_policy(disp_vf)) {
 		u32 frame_size = 0, h_size, v_size;
 		u8 pps_state = 0; /* pps no change */
 
@@ -3281,11 +3291,6 @@ static void dolby_vision_proc(
 			toggle_mode = 2; /* keep frame */
 		else
 			toggle_mode = 0; /* pasue frame */
-
-		if (layer->switch_vf && layer->vf_ext)
-			disp_vf = layer->vf_ext;
-		else
-			disp_vf = layer->dispbuf;
 
 		if (cur_frame_par) {
 			if (layer->new_vpp_setting) {
@@ -3337,6 +3342,16 @@ static void dolby_vision_proc(
 		dolby_vision_process(
 			disp_vf, frame_size,
 			toggle_mode, pps_state);
+		if (amdv_hdr_has_policy(disp_vf)) {
+			struct vframe_s *el = NULL;
+
+			if (amdv_hdr_allow_el(disp_vf) && !is_dolby_vision_el_disable())
+				el = dolby_vision_vf_peek_el(disp_vf);
+			if (el != cur_dispbuf2 || (!!el != dvel_status)) {
+				cur_dispbuf2 = el;
+				dvel_swap_frame(el);
+			}
+		}
 		dolby_vision_update_setting();
 	}
 	return;
@@ -7696,6 +7711,7 @@ s32 update_vframe_src_fmt(
 	vf->src_fmt.sei_ptr = sei;
 	vf->src_fmt.sei_size = size;
 	vf->src_fmt.dual_layer = false;
+	vf->dyn_hdr_present_mask &= ~VFRAME_DYN_HDR_DOVI;
 	if (debug_flag & DEBUG_FLAG_OMX_DV_DROP_FRAME) {
 		pr_info("===update vf %p, sei %p, size %d, dual_layer %d play_id = %d ===\n",
 			vf, sei, size, dual_layer,
@@ -7734,6 +7750,7 @@ s32 update_vframe_src_fmt(
 		else if (dual_layer || check_media_sei(sei, size, DV_SEI) ||
 			   check_media_sei(sei, size, DV_AV1_SEI)) {
 			vf->src_fmt.fmt = VFRAME_SIGNAL_FMT_DOVI;
+			vf->dyn_hdr_present_mask |= VFRAME_DYN_HDR_DOVI;
 			vf->src_fmt.dual_layer = dual_layer;
 #if PARSE_MD_IN_ADVANCE
 			if (vf->src_fmt.md_buf && vf->src_fmt.comp_buf) {
@@ -7778,10 +7795,12 @@ s32 update_vframe_src_fmt(
 		if ((signal_transfer_characteristic == 18) &&
 		    (signal_color_primaries == 9)) {
 			vf->src_fmt.fmt = VFRAME_SIGNAL_FMT_HLG;
-		} else if ((signal_transfer_characteristic == 0x30) &&
+		} else if ((signal_transfer_characteristic == 0x30 ||
+			    (vf->dyn_hdr_present_mask & VFRAME_DYN_HDR_HDR10P)) &&
 			     ((signal_color_primaries == 9) ||
 			      (signal_color_primaries == 2))) {
-			if (check_media_sei(sei, size, HDR10P))
+			if ((vf->dyn_hdr_present_mask & VFRAME_DYN_HDR_HDR10P) ||
+			    check_media_sei(sei, size, HDR10P))
 				vf->src_fmt.fmt =
 					VFRAME_SIGNAL_FMT_HDR10PLUS;
 			else /* TODO: if need switch to HDR10 */

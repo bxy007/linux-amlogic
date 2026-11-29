@@ -324,6 +324,8 @@ struct vout_device_s {
 		unsigned int size);
 	/* Reports whether the ready transmitter has released Dolby transport. */
 	bool (*dv_transport_cleared)(void);
+	bool (*cuva_native_available)(void);
+	u8 (*native_hdr_owner)(void);
 };
 
 int send_emp(enum eotf_type type,

@@ -16,6 +16,9 @@
  */
 
 /* Standard Linux headers */
+#include <linux/amlogic/media/amdolbyvision/dolby_vision.h>
+#include <linux/amlogic/media/utils/amstream.h>
+#include <uapi/linux/amlogic/amdolby_vision_uapi.h>
 #include <linux/amlogic/media/vfm/av1_aux.h>
 #include <linux/types.h>
 #include <linux/init.h>
@@ -575,7 +578,7 @@ void cuva_hdr_metadata_parse(char *metadata, uint32_t size)
 	totbitoffset += md_bits.system_start_code_bits;
 	pr_hdr("system_start_code = %d\n", cuva_metadata.system_start_code);
 
-	if (cuva_metadata.system_start_code == 0x1) {
+	if (cuva_metadata.system_start_code >= 1 && cuva_metadata.system_start_code <= 7) {
 		num_wds = 1;
 		/*maxrgb_pq*/
 		if (cuva_get_bits(metadata, totbitoffset,
@@ -919,7 +922,7 @@ static int parse_sei(char *sei_buf, uint32_t size)
 					p_sei[1] == 0x00 &&
 					p_sei[2] == 0x04 &&
 					p_sei[3] == 0x00 &&
-					p_sei[4] == 0x05)
+					(p_sei[4] == 0x05 || p_sei[4] == 0x06))
 					cuva_hdr_metadata_parse(p_sei, payload_size);
 				break;
 			default:
@@ -1100,6 +1103,31 @@ void parser_dynmic_metadata(struct vframe_s *vf)
 	if (vf && vf->source_type == VFRAME_SOURCE_TYPE_HDMI)
 		hdr10_plus_vf_md_parse(vf);
 	else if (vf && vf->source_type == VFRAME_SOURCE_TYPE_OTHERS) {
+		if ((vf->hdr10p_data_buf && vf->hdr10p_data_size) ||
+		    (vf->cuva_data_buf && vf->cuva_data_size)) {
+			memset(&hdr_plus_sei, 0, sizeof(hdr_plus_sei));
+			memset(&cuva_metadata, 0, sizeof(cuva_metadata));
+			if (vf->hdr10p_data_buf && vf->hdr10p_data_size)
+				parser_hdr10_plus_medata(vf->hdr10p_data_buf, vf->hdr10p_data_size);
+			if (vf->cuva_data_buf && vf->cuva_data_size)
+				cuva_hdr_metadata_parse(vf->cuva_data_buf, vf->cuva_data_size);
+			return;
+		}
+		if (vf->hdr_session_cookie && vf->dyn_hdr_present_mask) {
+			u8 payload[AML_DYN_HDR_MAX_PAYLOAD];
+
+			memset(&hdr_plus_sei, 0, sizeof(hdr_plus_sei));
+			memset(&cuva_metadata, 0, sizeof(cuva_metadata));
+			size = amdv_hdr_copy_t35(vf, AMDV_DYN_FMT_HDR10PLUS,
+						 payload, sizeof(payload));
+			if (size)
+				parser_hdr10_plus_medata((char *)payload, size);
+			size = amdv_hdr_copy_t35(vf, AMDV_DYN_FMT_VIVID,
+						 payload, sizeof(payload));
+			if (size)
+				cuva_hdr_metadata_parse((char *)payload, size);
+			return;
+		}
 		req.vf = vf;
 		req.bot_flag = 0;
 		req.aux_buf = NULL;

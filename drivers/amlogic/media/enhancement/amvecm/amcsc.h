@@ -277,6 +277,8 @@ extern int get_primaries_type(struct vframe_master_display_colour_s *p_mdc);
 #define PROC_CUVA_TO_HDR10P	4
 
 extern uint get_hdr10_plus_pkt_delay(void);
+void amvecm_reapply_hdr_route(void);
+void amvecm_retire_dynamic_hdr(const struct vinfo_s *vinfo, u8 keep);
 extern void update_hdr10_plus_pkt(bool enable,
 	void *hdr10plus_params,
 	void *send_info);

@@ -41,6 +41,7 @@
 #include "amcsc_pip.h"
 #include "set_hdr2_v0.h"
 #include <linux/amlogic/media/amdolbyvision/dolby_vision.h>
+#include <uapi/linux/amlogic/amdolby_vision_uapi.h>
 #include <linux/amlogic/media/video_sink/video_signal_notify.h>
 #include <linux/amlogic/media/video_sink/video.h>
 #include "hdr/am_hdr10_plus.h"
@@ -3836,9 +3837,20 @@ static void print_primaries_info(struct vframe_master_display_colour_s *p)
 }
 
 static uint cur_vd_signal_type = 0xffffffff;
+static u8 csc_dyn_format[VD_PATH_MAX];
+static bool csc_have_dyn_format[VD_PATH_MAX];
 void get_cur_vd_signal_type(enum vd_path_e vd_path)
 {
 	cur_vd_signal_type = cur_signal_type[vd_path];
+	if (csc_have_dyn_format[vd_path]) {
+		cur_vd_signal_type &= ~BIT(31);
+		if (((cur_vd_signal_type >> 8) & 0xff) == 0x30)
+			cur_vd_signal_type = (cur_vd_signal_type & ~0xff00U) | (16 << 8);
+		if (csc_dyn_format[vd_path] == AMDV_DYN_FMT_HDR10PLUS)
+			cur_vd_signal_type = (cur_vd_signal_type & ~0xff00U) | (0x30 << 8);
+		else if (csc_dyn_format[vd_path] == AMDV_DYN_FMT_VIVID)
+			cur_vd_signal_type |= BIT(31);
+	}
 }
 
 int get_primaries_type(struct vframe_master_display_colour_s *p_mdc)
@@ -4112,6 +4124,13 @@ uint32_t sink_hdr_support(const struct vinfo_s *vinfo)
 	return hdr_cap;
 }
 EXPORT_SYMBOL(sink_hdr_support);
+
+static bool hdr_route_reapply;
+
+void amvecm_reapply_hdr_route(void)
+{
+	WRITE_ONCE(hdr_route_reapply, true);
+}
 
 void amvecm_invalidate_cur_signal_type(void)
 {
@@ -6965,6 +6984,27 @@ bool is_vinfo_available(const struct vinfo_s *vinfo)
 }
 EXPORT_SYMBOL(is_vinfo_available);
 
+static u8 csc_select_dyn_format(struct vframe_s *vf, enum vd_path_e path,
+			       const struct vinfo_s *vinfo)
+{
+	u8 transfer = vf->src_transfer_characteristic ?: (vf->signal_type >> 8) & 0xff;
+	int selected = path == VD1_PATH ? amdv_get_bypass_selected_dyn_format(vf) : -ENOENT;
+	bool hdr10plus = (vf->dyn_hdr_present_mask & VFRAME_DYN_HDR_HDR10P) ||
+		(vf->hdr10p_data_buf && vf->hdr10p_data_size) || transfer == 0x30;
+	bool cuva = (vf->dyn_hdr_present_mask & VFRAME_DYN_HDR_CUVA) ||
+		(vf->cuva_data_buf && vf->cuva_data_size) || (vf->signal_type & BIT(31));
+
+	if (selected >= 0)
+		return selected;
+	if (cuva && (transfer == 16 || transfer == 18 || transfer == 0x30))
+		return AMDV_DYN_FMT_VIVID;
+	if (hdr10plus && (transfer == 16 || transfer == 0x30) &&
+	    ((path == VD1_PATH && sink_support_hdr10_plus(vinfo)) ||
+	     (!sink_support_hdr(vinfo) && !is_dolby_vision_enable())))
+		return AMDV_DYN_FMT_HDR10PLUS;
+	return AMDV_DYN_FMT_NONE;
+}
+
 static enum hdr_type_e get_source_type(enum vd_path_e vd_path)
 {
 	get_cur_vd_signal_type(vd_path);
@@ -7135,7 +7175,7 @@ static bool cuva_metadata_update(
 
 	cuva_hdr_vsif_pkt_update(vsif_paras);
 	cuva_hdr_emds_pkt_update(emds_paras);
-	if (emds_paras->system_start_code != 1)
+	if (!emds_paras->system_start_code || emds_paras->system_start_code > 7)
 		return false;
 	emds_paras->transfer_character = ((vf->signal_type >> 8) & 0xff) == 18;
 	emds_paras->max_display_mastering_lum = min_t(u32, 65535,
@@ -7219,7 +7259,7 @@ static bool hdr10_plus_pkt_on;
 /* 0: no delay, 1:delay one frame, >1:delay one frame and repeat */
 static uint hdr10_plus_pkt_delay = 1;
 static struct hdr10plus_para cur_hdr10plus_params;
-static struct master_display_info_s cur_send_info;
+static struct master_display_info_s cur_hdr10plus_send_info, cur_cuva_send_info;
 module_param(hdr10_plus_pkt_delay, uint, 0664);
 
 uint get_hdr10_plus_pkt_delay(void)
@@ -7243,6 +7283,29 @@ uint get_cuva_pkt_delay(void)
 }
 EXPORT_SYMBOL(get_cuva_pkt_delay);
 
+/* Retire packet ownership without requesting an SDR handoff for PQ/HLG. */
+void amvecm_retire_dynamic_hdr(const struct vinfo_s *vinfo, u8 keep)
+{
+	struct vout_device_s *vdev = vinfo ? vinfo->vout_device : NULL;
+
+	if (keep != AMDV_DYN_FMT_HDR10PLUS) {
+		hdr10_plus_pkt_on = false;
+		hdr10_plus_pkt_update = HDRPLUS_PKT_IDLE;
+		memset(last_hdmitx_hdr10plus_valid, 0, sizeof(last_hdmitx_hdr10plus_valid));
+		if (vdev && vdev->fresh_tx_hdr10plus_pkt)
+			vdev->fresh_tx_hdr10plus_pkt(0, NULL);
+	}
+	if (keep != AMDV_DYN_FMT_VIVID) {
+		cuva_pkt_on = false;
+		cuva_pkt_update = CUVA_PKT_IDLE;
+		memset(last_hdmitx_cuva_valid, 0, sizeof(last_hdmitx_cuva_valid));
+		if (vdev && vdev->fresh_tx_cuva_hdr_vs_emds)
+			vdev->fresh_tx_cuva_hdr_vs_emds(NULL);
+		if (vdev && vdev->fresh_tx_cuva_hdr_vsif)
+			vdev->fresh_tx_cuva_hdr_vsif(NULL);
+	}
+}
+
 void update_hdr10_plus_pkt(bool enable,
 	void *hdr10plus_params,
 	void *send_info)
@@ -7251,7 +7314,7 @@ void update_hdr10_plus_pkt(bool enable,
 	struct vout_device_s *vdev = NULL;
 	bool follow_sink;
 
-	if (vinfo->vout_device) {
+	if (vinfo && vinfo->vout_device) {
 		vdev = vinfo->vout_device;
 		if (!vdev)
 			return;
@@ -7265,7 +7328,7 @@ void update_hdr10_plus_pkt(bool enable,
 	if (hdr10_plus_pkt_on) {
 		memcpy((void *)&cur_hdr10plus_params, hdr10plus_params,
 			sizeof(struct hdr10plus_para));
-		memcpy((void *)&cur_send_info, send_info,
+		memcpy((void *)&cur_hdr10plus_send_info, send_info,
 			sizeof(struct master_display_info_s));
 		hdr10_plus_pkt_update = HDRPLUS_PKT_UPDATE;
 		pr_csc(2, "update_hdr10_plus_pkt on\n");
@@ -7304,7 +7367,7 @@ void update_cuva_pkt(bool enable,
 	struct vout_device_s *vdev = NULL;
 	bool follow_sink;
 
-	if (vinfo->vout_device) {
+	if (vinfo && vinfo->vout_device) {
 		vdev = vinfo->vout_device;
 		if (!vdev)
 			return;
@@ -7320,7 +7383,7 @@ void update_cuva_pkt(bool enable,
 			sizeof(struct cuva_hdr_vsif_para));
 		memcpy((void *)&cur_edms_params, edms_params,
 			sizeof(struct cuva_hdr_vs_emds_para));
-		memcpy((void *)&cur_send_info, send_info,
+		memcpy((void *)&cur_cuva_send_info, send_info,
 					sizeof(struct master_display_info_s));
 		cuva_pkt_update = CUVA_PKT_UPDATE;
 		pr_csc(2, "update_cuva_pkt on\n");
@@ -7365,7 +7428,7 @@ void send_hdr10_plus_pkt(enum vd_path_e vd_path)
 	struct vinfo_s *vinfo = get_current_vinfo();
 	struct vout_device_s *vdev = NULL;
 
-	if (vinfo->vout_device) {
+	if (vinfo && vinfo->vout_device) {
 		vdev = vinfo->vout_device;
 		if (!vdev)
 			return;
@@ -7378,7 +7441,7 @@ void send_hdr10_plus_pkt(enum vd_path_e vd_path)
 		if (!vdev)
 			return;
 		vdev->fresh_tx_hdr_pkt(
-			&cur_send_info);
+			&cur_hdr10plus_send_info);
 		vdev->fresh_tx_hdr10plus_pkt(
 			hdr10_plus_pkt_on,
 			&cur_hdr10plus_params);
@@ -7394,7 +7457,7 @@ void send_hdr10_plus_pkt(enum vd_path_e vd_path)
 		if (!vdev)
 			return;
 		vdev->fresh_tx_hdr_pkt(
-			&cur_send_info);
+			&cur_hdr10plus_send_info);
 		vdev->fresh_tx_hdr10plus_pkt(
 			hdr10_plus_pkt_on,
 			&cur_hdr10plus_params);
@@ -7410,7 +7473,7 @@ void send_cuva_pkt(enum vd_path_e vd_path)
 	struct vinfo_s *vinfo = get_current_vinfo();
 	struct vout_device_s *vdev = NULL;
 
-	if (vinfo->vout_device) {
+	if (vinfo && vinfo->vout_device) {
 		vdev = vinfo->vout_device;
 		if (!vdev)
 			return;
@@ -7425,7 +7488,7 @@ void send_cuva_pkt(enum vd_path_e vd_path)
 		if (!vdev)
 			return;
 		vdev->fresh_tx_hdr_pkt(
-			&cur_send_info);
+			&cur_cuva_send_info);
 		if (!vinfo->hdr_info.cuva_info.rx_mode_sup &&
 		    vinfo->hdr_info.cuva_info.monitor_mode_sup == 1) {
 			vdev->fresh_tx_cuva_hdr_vsif(
@@ -8176,9 +8239,15 @@ static int vpp_matrix_update(
 	if (!cpu_after_eq(MESON_CPU_MAJOR_ID_G12A))
 		hdr_support_process(vinfo, vd_path);
 
-	if (vf && vinfo)
-		signal_change_flag =
-			signal_type_changed(vf, vinfo, vd_path);
+	if (vf && vinfo) {
+		u8 dynamic = csc_select_dyn_format(vf, vd_path, vinfo);
+
+		signal_change_flag = signal_type_changed(vf, vinfo, vd_path);
+		if (!csc_have_dyn_format[vd_path] || dynamic != csc_dyn_format[vd_path])
+			signal_change_flag |= SIG_CS_CHG;
+		csc_have_dyn_format[vd_path] = true;
+		csc_dyn_format[vd_path] = dynamic;
+	}
 
 	if ((flags & CSC_FLAG_CHECK_OUTPUT) &&
 	    (signal_change_flag & SIG_PRI_INFO)) {
@@ -8240,7 +8309,8 @@ static int vpp_matrix_update(
 		source_format[VD2_PATH] = get_source_type(VD2_PATH);
 		get_cur_vd_signal_type(vd_path);
 		signal_change_flag |=
-			hdr_policy_process(vinfo, source_format, vd_path);
+			hdr_policy_process(vinfo, source_format, vd_path,
+				vd_path == VD1_PATH && amdv_hdr_original_route(vf));
 		if (signal_change_flag & SIG_OUTPUT_MODE_CHG) {
 			if (!is_video_layer_on(vd_path))
 				video_layer_wait_on[vd_path] = true;
@@ -8253,16 +8323,20 @@ static int vpp_matrix_update(
 	}
 
 	if (vf && (flags & (CSC_FLAG_TOGGLE_FRAME | CSC_FLAG_FORCE_SIGNAL))) {
-		hdr10p_meta_updated =
+		hdr10p_meta_updated = csc_type == VPP_MATRIX_BT2020YUV_BT2020RGB_DYNAMIC &&
 		hdr10_plus_metadata_update(vf, csc_type,
 					   &hdmitx_hdr10plus_params[vd_path],
 					   vd_path);
-		cuva_meta_updated =
+		cuva_meta_updated = csc_type == VPP_MATRIX_BT2020YUV_BT2020RGB_CUVA &&
 			cuva_metadata_update(vf, csc_type,
 			&hdmitx_vsif_params[vd_path],
 			&hdmitx_edms_params[vd_path],
 			vd_path);
 
+		if (csc_type != VPP_MATRIX_BT2020YUV_BT2020RGB_DYNAMIC)
+			last_hdmitx_hdr10plus_valid[vd_path] = false;
+		if (csc_type != VPP_MATRIX_BT2020YUV_BT2020RGB_CUVA)
+			last_hdmitx_cuva_valid[vd_path] = false;
 		if ((csc_type == VPP_MATRIX_BT2020YUV_BT2020RGB_DYNAMIC) ||
 		    (csc_type == VPP_MATRIX_BT2020YUV_BT2020RGB) ||
 		    (csc_type == VPP_MATRIX_BT2020YUV_BT2020RGB_CUVA)) {
@@ -8457,6 +8531,18 @@ int amvecm_matrix_process(
 		return 0;
 	}
 
+	if (vd_path == VD1_PATH && (vf || vf_rpt) &&
+	    !(flags & CSC_FLAG_CHECK_OUTPUT) && !is_dolby_vision_on() &&
+	    xchg(&hdr_route_reapply, false)) {
+		amvecm_invalidate_cur_signal_type();
+		amvecm_invalidate_output_format();
+		/* The new TX mode may have cleared the last packet. */
+		last_hdmitx_hdr10plus_valid[vd_path] = false;
+		last_hdmitx_cuva_valid[vd_path] = false;
+		flags |= CSC_FLAG_FORCE_SIGNAL;
+		cap_changed = true;
+	}
+
 	if (reload_mtx) {
 		for (i = 0; i < NUM_MATRIX; i++)
 			if (reload_mtx & (1 << i))
@@ -8506,7 +8592,7 @@ int amvecm_matrix_process(
 					   &current_hdr_cap[vd_path],
 					   &current_sink_available[vd_path]);
 	if (sink_changed) {
-		cap_changed = sink_changed & 0x02;
+		cap_changed |= sink_changed & 0x02;
 		pr_csc(4, "sink %s, cap%s 0x%x, vd%d %s %p %p\n",
 		       current_sink_available[vd_path] ? "on" : "off",
 		       cap_changed ? " changed" : "",

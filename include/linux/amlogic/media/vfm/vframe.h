@@ -604,22 +604,39 @@ struct vframe_s {
 
 	u32 hdr10p_data_size;
 	char *hdr10p_data_buf;
+	u16 cuva_data_size;
+	char *cuva_data_buf;
+	u8 src_transfer_characteristic;
+	u8 dyn_hdr_present_mask;
+	u32 hdr_session_cookie;
+	u32 hdr_session_epoch;
+	u64 hdr_frame_id;
 
 	bool discard_dv_data;
 	u32 hdr10_l1_session;
 	u64 hdr10_l1_frame_id;
 } /*vframe_t */;
 
+#define VFRAME_DYN_HDR_DOVI   (1U << 0)
+#define VFRAME_DYN_HDR_HDR10P (1U << 1)
+#define VFRAME_DYN_HDR_CUVA   (1U << 2)
+
 /* Detach borrowed decoder metadata from a copy that can outlive its owner. */
 static inline void vframe_detach_av1_aux(struct vframe_s *vf)
 {
-	if (!(vf->flag & VFRAME_FLAG_AV1_AUX))
+	if (!vf)
 		return;
 	vf->flag &= ~VFRAME_FLAG_AV1_AUX;
 	vf->src_fmt.sei_ptr = NULL;
 	vf->src_fmt.sei_size = 0;
+	vf->src_fmt.md_buf = NULL;
+	vf->src_fmt.md_size = 0;
+	vf->src_fmt.comp_buf = NULL;
+	vf->src_fmt.comp_size = 0;
 	vf->hdr10p_data_buf = NULL;
 	vf->hdr10p_data_size = 0;
+	vf->cuva_data_buf = NULL;
+	vf->cuva_data_size = 0;
 }
 
 #if 0

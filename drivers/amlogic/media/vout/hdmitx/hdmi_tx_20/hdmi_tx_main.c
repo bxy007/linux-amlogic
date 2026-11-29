@@ -86,7 +86,11 @@ static int set_disp_mode_auto(void);
 static void hdmitx_get_edid(struct hdmitx_dev *hdev);
 static void hdmitx_set_drm_pkt(struct master_display_info_s *data);
 static void hdmitx_hdr_to_sdr_flush(void);
+#include <uapi/linux/amlogic/amdolby_vision_uapi.h>
+
 static bool hdmitx_dv_transport_cleared(void);
+static bool hdmitx_cuva_native_available(void);
+static u8 hdmitx_native_hdr_owner(void);
 enum hdr_sdr_pause_reason {
 	HDR_SDR_EARLY_SUSPEND = BIT(0),
 	HDR_SDR_SYSTEM_SUSPEND = BIT(1),
@@ -146,6 +150,8 @@ struct vout_device_s hdmitx_vdev = {
 	.fresh_tx_cuva_hdr_vs_emds = hdmitx_set_cuva_hdr_vs_emds,
 	.fresh_tx_emp_pkt = hdmitx_set_emp_pkt,
 	.dv_transport_cleared = hdmitx_dv_transport_cleared,
+	.cuva_native_available = hdmitx_cuva_native_available,
+	.native_hdr_owner = hdmitx_native_hdr_owner,
 };
 
 struct hdmi_config_platform_data *hdmi_pdata;
@@ -1744,6 +1750,22 @@ static bool hdmitx_hdr_sdr_has_live_owner(void)
 	return hdmitx_hdr10p_en() || hdmitx_dv_en() || hdmitx_cuva_has_live_owner();
 }
 
+/* Caller holds edid_spinlock. A modeset can clear the packet before handoff.
+ * Drop the old bookkeeping in either case, and only clear an HDR10+ VSIF.
+ */
+static bool hdmitx_retire_hdr10plus_locked(struct hdmitx_dev *hdev)
+{
+	bool live = hdmitx_hdr10p_en();
+	bool tracked = hdev->hdr10plus_feature || hdr_status_pos == 3;
+
+	if (live)
+		hdev->hwop.setpacket(HDMI_PACKET_VEND, NULL, NULL);
+	hdev->hdr10plus_feature = 0;
+	if (hdr_status_pos == 3)
+		hdr_status_pos = hdmitx_hdr_en() ? 1 : 0;
+	return live || tracked;
+}
+
 /* The deferred packet writers and their ownership state share edid_spinlock. */
 static void hdmitx_hdr_sdr_schedule_retire(void)
 {
@@ -2205,6 +2227,10 @@ static void hdmitx_set_drm_pkt(struct master_display_info_s *data)
 	/* Repeated BT.709 callbacks leave the owned zero HDR10+ VSIF on the wire. */
 	if (!data || !hdev->rxcap.hdr_info2.hdr_support || !hdmitx_hdr_sdr_target(hdev))
 		hdmitx_hdr_sdr_clear_zero_vsif(hdev);
+	if (data && hdev->hdr_transfer_feature != T_SMPTE_ST_2084 &&
+	    hdev->hdr_transfer_feature != 0x30 &&
+	    hdmitx_retire_hdr10plus_locked(hdev) && hdmitx_hdr_sdr_target(hdev))
+		clear_hdr10plus_flag = true;
 	if (hdr_status_pos != 4)
 		hdr_status_pos = 1;
 	/* if VSIF/DV or VSIF/HDR10P packet is enabled, disable it */
@@ -2561,6 +2587,9 @@ void hdmitx_set_vsif_pkt(enum eotf_type type,
 		pr_debug("hdmitx_set_vsif_pkt: type=%d, tunnel_mode=%d, signal_sdr=%d\n",
 			type, tunnel_mode, signal_sdr);
 	}
+	if (type == EOTF_T_DOLBYVISION || type == EOTF_T_LL_MODE ||
+	    type == EOTF_T_DV_AHEAD)
+		hdmitx_retire_hdr10plus_locked(hdev);
 	hdmitx_hdr_sdr_clear_zero_vsif(hdev);
 	hdr_status_pos = 2;
 
@@ -2904,18 +2933,19 @@ static void hdmitx_set_hdr10plus_pkt(unsigned int flag,
 	}
 
 	if ((!data) || (!flag)) {
-		pr_debug("hdmitx_set_hdr10plus_pkt: null vsif\n");
-		hdev->hwop.setpacket(HDMI_PACKET_VEND, NULL, NULL);
-		hdev->hwop.cntlconfig(hdev, CONF_AVI_BT2020,
-			CLR_AVI_BT2020);
-		hdev->hdr10plus_feature = 0;
-		hdr_sdr_zero_vsif.active = false;
-		if (hdr_status_pos == 4)
-			hdr_status_pos = 0;
-		hdmitx_hdr_to_sdr_finish(hdev, false);
+		if (hdmitx_retire_hdr10plus_locked(hdev) &&
+		    !hdmitx_hdr_sdr_has_live_owner()) {
+			clear_hdr10plus_flag = true;
+			if (hdmitx_hdr_sdr_target(hdev)) {
+				hdmitx_hdr_to_sdr_arm(hdev);
+				hdmitx_hdr_to_sdr_finish(hdev, false);
+			}
+		}
 		goto unlock;
 	}
 
+	if (hdmitx_dv_en())
+		goto unlock;
 	hdmitx_hdr_to_sdr_cancel();
 	hdmitx_cuva_emp_stop_locked(hdev);
 	cuva_emp_hdr_owner = false;
@@ -2974,6 +3004,10 @@ static void hdmitx_set_cuva_hdr_vsif(struct cuva_hdr_vsif_para *data)
 
 	spin_lock_irqsave(&hdev->edid_spinlock, flags);
 	if (!data) {
+		if (hdmitx_vendor_oui() != CUVA_IEEEOUI) {
+			spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+			return;
+		}
 		hdev->hwop.setpacket(HDMI_PACKET_VEND, NULL, NULL);
 		hdr_sdr_zero_vsif.active = false;
 		if (hdr_status_pos == 4)
@@ -2982,6 +3016,7 @@ static void hdmitx_set_cuva_hdr_vsif(struct cuva_hdr_vsif_para *data)
 		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 		return;
 	}
+	hdmitx_retire_hdr10plus_locked(hdev);
 	hdmitx_hdr_sdr_clear_zero_vsif(hdev);
 	hdmitx_hdr_to_sdr_cancel();
 	ven_db[0] = GET_OUI_BYTE0(CUVA_IEEEOUI);
@@ -3006,6 +3041,32 @@ static unsigned int cuva_emp_slot;
 static unsigned int cuva_emp_updates;
 static bool cuva_emp_active;
 
+static bool hdmitx_cuva_native_available(void)
+{
+	struct hdmitx_dev *hdev = &hdmitx_device;
+
+	return READ_ONCE(cuva_emp_buffer) && hdev->chip_type >= MESON_CPU_ID_G12A &&
+		READ_ONCE(hdev->ready) && READ_ONCE(hdev->hpd_state) &&
+		READ_ONCE(hdev->rxcap.hdr_info.cuva_info.rx_mode_sup);
+}
+
+static u8 hdmitx_native_hdr_owner(void)
+{
+	struct hdmitx_dev *hdev = &hdmitx_device;
+	unsigned long flags;
+	u8 result = AMDV_DYN_FMT_NONE;
+
+	spin_lock_irqsave(&hdev->edid_spinlock, flags);
+	if (hdev->ready && hdev->hpd_state && !hdmitx_dv_en()) {
+		if (cuva_emp_active)
+			result = AMDV_DYN_FMT_VIVID;
+		else if (hdmitx_hdr10p_en())
+			result = AMDV_DYN_FMT_HDR10PLUS;
+	}
+	spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
+	return result;
+}
+
 /* Caller holds edid_spinlock. Other packet owners are left untouched. */
 static void hdmitx_cuva_emp_stop_locked(struct hdmitx_dev *hdev)
 {
@@ -3029,7 +3090,8 @@ static void hdmitx_set_cuva_hdr_vs_emds(struct cuva_hdr_vs_emds_para *data)
 		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 		return;
 	}
-	if (!cuva_emp_buffer || hdev->chip_type < MESON_CPU_ID_G12A) {
+	if (!cuva_emp_buffer || hdev->chip_type < MESON_CPU_ID_G12A ||
+	    !hdev->rxcap.hdr_info.cuva_info.rx_mode_sup || !hdev->ready || hdmitx_dv_en()) {
 		spin_unlock_irqrestore(&hdev->edid_spinlock, flags);
 		return;
 	}
@@ -3118,6 +3180,7 @@ static void hdmitx_set_cuva_hdr_vs_emds(struct cuva_hdr_vs_emds_para *data)
 	vs_emds[2].pb[5] = data->max_display_mastering_lum >> 8;
 	vs_emds[2].pb[6] = data->max_display_mastering_lum & 0xff;
 
+	hdmitx_retire_hdr10plus_locked(hdev);
 	hdmitx_hdr_sdr_clear_zero_vsif(hdev);
 	hdmitx_hdr_to_sdr_cancel();
 	cuva_emp_slot ^= 1;
@@ -4149,8 +4212,7 @@ static ssize_t show_hdmi_hdr_status(struct device *dev,
 	int pos = 0;
 	struct hdmitx_dev *hdev = &hdmitx_device;
 
-	/* pos = 3 */
-	if ((hdr_status_pos == 3) || (hdev->hdr10plus_feature)) {
+	if (READ_ONCE(hdev->ready) && hdmitx_hdr10p_en()) {
 		pos += snprintf(buf + pos, PAGE_SIZE, "HDR10Plus-VSIF");
 		return pos;
 	}
@@ -4169,8 +4231,8 @@ static ssize_t show_hdmi_hdr_status(struct device *dev,
 		}
 	}
 
-	/* pos = 1 */
-	if (hdr_status_pos == 1) {
+	/* Static fallback can remain when a modeset clears the HDR10+ VSIF. */
+	if (hdr_status_pos == 1 || hdr_status_pos == 3) {
 		if (hdev->hdr_transfer_feature == T_SMPTE_ST_2084) {
 			if (hdev->hdr_color_feature == C_BT2020) {
 				pos += snprintf(buf + pos, PAGE_SIZE,

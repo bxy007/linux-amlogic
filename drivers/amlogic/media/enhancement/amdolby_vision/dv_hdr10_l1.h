@@ -1136,6 +1136,113 @@ static inline bool dv_hdr10_l1_analyze_nv21(
 
 /* ================= Bit-exact Profile 8.1 RPU NALU Writer ================= */
 
+/*
+ * ST 2084 inverse EOTF for luminance in 0.0001 cd/m^2. Use exact half-code
+ * thresholds through PQ 128, then interpolate EOTF samples eight codes apart.
+ * The interpolation differs from direct nearest-code rounding by at most one.
+ */
+static inline u16 dv_hdr10_l1_nits_to_pq12(u32 nits_10000)
+{
+	static const u8 low_thresholds[] = {
+		1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 5,
+		5, 6, 6, 7, 7, 8, 8, 9, 10, 10, 11, 12, 12, 13, 14, 15,
+		16, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 29, 30, 31,
+		32, 33, 35, 36, 37, 39, 40, 41, 43, 44, 46, 47, 49, 50, 52, 53,
+		55, 57, 58, 60, 62, 63, 65, 67, 69, 71, 72, 74, 76, 78, 80, 82,
+		84, 86, 88, 91, 93, 95, 97, 99, 102, 104, 106, 109, 111, 113, 116, 118,
+		121, 123, 126, 129, 131, 134, 137, 139, 142, 145, 148, 150, 153, 156, 159, 162,
+		165, 168, 171, 174, 177, 181, 184, 187, 190, 194, 197, 200, 204, 207, 211, 214,
+	};
+	static const u32 samples[] = {
+		215, 245, 276, 311, 347, 386, 428, 472, 519,
+		569, 622, 678, 737, 799, 865, 934, 1007, 1083,
+		1163, 1247, 1335, 1427, 1523, 1624, 1729, 1838, 1953,
+		2072, 2196, 2325, 2459, 2599, 2744, 2895, 3052, 3214,
+		3383, 3558, 3740, 3927, 4122, 4324, 4532, 4748, 4972,
+		5203, 5441, 5688, 5943, 6206, 6478, 6759, 7048, 7347,
+		7655, 7973, 8301, 8638, 8986, 9345, 9714, 10095, 10486,
+		10890, 11305, 11732, 12171, 12623, 13088, 13566, 14057, 14562,
+		15082, 15615, 16163, 16727, 17305, 17899, 18509, 19136, 19779,
+		20439, 21116, 21811, 22524, 23256, 24006, 24776, 25565, 26375,
+		27205, 28056, 28928, 29822, 30738, 31677, 32639, 33624, 34634,
+		35668, 36727, 37812, 38923, 40060, 41225, 42417, 43638, 44887,
+		46166, 47475, 48814, 50184, 51586, 53020, 54488, 55989, 57524,
+		59095, 60701, 62343, 64023, 65740, 67496, 69291, 71126, 73002,
+		74919, 76879, 78882, 80929, 83020, 85158, 87342, 89574, 91853,
+		94182, 96562, 98992, 101475, 104011, 106600, 109245, 111946, 114705,
+		117521, 120397, 123333, 126331, 129392, 132517, 135707, 138963, 142286,
+		145679, 149141, 152675, 156282, 159963, 163719, 167551, 171462, 175453,
+		179525, 183679, 187917, 192241, 196653, 201153, 205743, 210426, 215202,
+		220074, 225043, 230111, 235279, 240550, 245926, 251408, 256998, 262699,
+		268511, 274438, 280481, 286643, 292925, 299330, 305860, 312517, 319303,
+		326221, 333273, 340462, 347790, 355259, 362873, 370633, 378542, 386603,
+		394819, 403192, 411725, 420421, 429283, 438314, 447517, 456895, 466451,
+		476189, 486111, 496220, 506521, 517016, 527709, 538604, 549703, 561012,
+		572532, 584269, 596226, 608407, 620815, 633455, 646332, 659448, 672809,
+		686419, 700281, 714401, 728784, 743433, 758353, 773550, 789028, 804792,
+		820847, 837199, 853852, 870812, 888084, 905673, 923586, 941828, 960405,
+		979323, 998587, 1018204, 1038180, 1058522, 1079235, 1100326, 1121803, 1143671,
+		1165938, 1188611, 1211696, 1235202, 1259135, 1283503, 1308313, 1333575, 1359294,
+		1385480, 1412140, 1439284, 1466918, 1495053, 1523697, 1552859, 1582548, 1612773,
+		1643543, 1674869, 1706760, 1739226, 1772278, 1805924, 1840177, 1875046, 1910543,
+		1946678, 1983463, 2020909, 2059028, 2097831, 2137332, 2177541, 2218472, 2260137,
+		2302550, 2345723, 2389670, 2434404, 2479940, 2526291, 2573472, 2621498, 2670383,
+		2720143, 2770794, 2822350, 2874828, 2928244, 2982615, 3037958, 3094290, 3151628,
+		3209991, 3269396, 3329862, 3391408, 3454052, 3517815, 3582716, 3648776, 3716015,
+		3784453, 3854113, 3925016, 3997184, 4070639, 4145405, 4221505, 4298962, 4377801,
+		4458047, 4539724, 4622858, 4707475, 4793602, 4881265, 4970492, 5061311, 5153751,
+		5247839, 5343607, 5441083, 5540299, 5641286, 5744076, 5848700, 5955192, 6063585,
+		6173914, 6286213, 6400518, 6516864, 6635289, 6755831, 6878526, 7003415, 7130536,
+		7259930, 7391638, 7525702, 7662164, 7801068, 7942458, 8086379, 8232877, 8381998,
+		8533791, 8688304, 8845586, 9005687, 9168659, 9334555, 9503426, 9675328, 9850316,
+		10028446, 10209776, 10394364, 10582269, 10773552, 10968276, 11166503, 11368297, 11573724,
+		11782850, 11995744, 12212474, 12433112, 12657729, 12886399, 13119196, 13356196, 13597477,
+		13843119, 14093201, 14347806, 14607018, 14870922, 15139604, 15413155, 15691663, 15975222,
+		16263926, 16557869, 16857150, 17161868, 17472125, 17788024, 18109671, 18437172, 18770639,
+		19110182, 19455915, 19807955, 20166421, 20531432, 20903112, 21281587, 21666985, 22059436,
+		22459074, 22866034, 23280455, 23702478, 24132248, 24569910, 25015616, 25469517, 25931770,
+		26402533, 26881969, 27370244, 27867525, 28373985, 28889800, 29415148, 29950213, 30495180,
+		31050239, 31615585, 32191416, 32777933, 33375342, 33983854, 34603682, 35235046, 35878169,
+		36533278, 37200606, 37880389, 38572871, 39278298, 39996922, 40729000, 41474794, 42234573,
+		43008610, 43797183, 44600578, 45419086, 46253002, 47102631, 47968280, 48850266, 49748911,
+		50664543, 51597499, 52548120, 53516758, 54503768, 55509517, 56534375, 57578724, 58642952,
+		59727454, 60832637, 61958912, 63106703, 64276440, 65468563, 66683522, 67921777, 69183795,
+		70470056, 71781049, 73117274, 74479241, 75867471, 77282497, 78724863, 80195123, 81693847,
+		83221614, 84779017, 86366660, 87985162, 89635156, 91317287, 93032214, 94780612, 96563170,
+		98380592, 100000000,
+	};
+	u32 lo = 0, hi, mid, step, dx;
+
+	if (nits_10000 >= 100000000U)
+		return 4095;
+	if (nits_10000 < samples[0]) {
+		hi = sizeof(low_thresholds);
+		while (lo < hi) {
+			mid = (lo + hi) / 2;
+			if (nits_10000 >= low_thresholds[mid])
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		return (u16)lo;
+	}
+	if (nits_10000 >= 1000000U && nits_10000 % 10000U == 0)
+		return dv_hdr10_max_lum_to_pq12(nits_10000 / 10000U);
+
+	hi = sizeof(samples) / sizeof(samples[0]) - 1;
+	while (hi - lo > 1) {
+		mid = (lo + hi) / 2;
+		if (nits_10000 >= samples[mid])
+			lo = mid;
+		else
+			hi = mid;
+	}
+	step = hi == sizeof(samples) / sizeof(samples[0]) - 1 ? 7 : 8;
+	dx = samples[hi] - samples[lo];
+	return (u16)(128 + lo * 8 +
+		((nits_10000 - samples[lo]) * step + dx / 2) / dx);
+}
+
 struct dv_l1_bsw {
 	u8 *buf;
 	u32 cap;
@@ -1268,9 +1375,10 @@ static inline void dv_hdr10_l1_normalize_rpu_params(
  *   [00 00 00 01] [0x19 <payload> <crc32> 0x80]
  * Returns total byte length, or 0 on overflow.
  */
-static inline u32 dv_hdr10_l1_build_p81_rbsp(
+static inline u32 dv_hdr10_l1_build_rbsp(
 	const struct dv_hdr10_l1_rpu_params *p,
-	u8 *out_buf, u32 out_cap)
+	u8 *out_buf, u32 out_cap,
+	void (*write_curves)(struct dv_l1_bsw *))
 {
 	struct dv_l1_bsw w;
 	u32 crc, i;
@@ -1338,25 +1446,7 @@ static inline u32 dv_hdr10_l1_build_p81_rbsp(
 	dv_l1_bsw_put_ue(&w, 0);        /* mapping_color_space */
 	dv_l1_bsw_put_ue(&w, 0);        /* mapping_chroma_format_idc */
 
-	/* 3 channels identity pivots [0, 1023] */
-	for (i = 0; i < 3; i++) {
-		dv_l1_bsw_put_ue(&w, 0);    /* num_pivots_minus2 = 0 */
-		dv_l1_bsw_putn(&w, 0, 10);
-		dv_l1_bsw_putn(&w, 1023, 10);
-	}
-	dv_l1_bsw_put_ue(&w, 0);        /* num_x_partitions_minus1 */
-	dv_l1_bsw_put_ue(&w, 0);        /* num_y_partitions_minus1 */
-
-	/* 3 channels identity polynomial y = 0 + 1*x */
-	for (i = 0; i < 3; i++) {
-		dv_l1_bsw_put_ue(&w, 0);    /* mapping_idc = Polynomial */
-		dv_l1_bsw_put_ue(&w, 0);    /* poly_order_minus1 = 0 (order 1) */
-		dv_l1_bsw_put1(&w, 0);      /* linear_interp_flag = 0 */
-		dv_l1_bsw_put_se(&w, 0);    /* coef0 int = 0 */
-		dv_l1_bsw_putn(&w, 0, 23);  /* coef0 frac = 0 */
-		dv_l1_bsw_put_se(&w, 1);    /* coef1 int = 1 */
-		dv_l1_bsw_putn(&w, 0, 23);  /* coef1 frac = 0 */
-	}
+	write_curves(&w);
 
 	/* DM metadata */
 	dv_l1_bsw_put_ue(&w, 0);        /* affected_dm_metadata_id */
@@ -1497,26 +1587,45 @@ static inline u32 dv_hdr10_l1_build_p81_rbsp(
 	return 4 + w.byte_pos;
 }
 
-/*
- * Build a complete HEVC Annex-B Profile 8.1 RPU NALU (matching Kodi's
- * DoViRpuWriter.cpp):
- *   [00 00 00 01 7C 01] [EBSP(0x19 <payload> <crc32> 0x80)]
- * Returns total byte length, or 0 on overflow.
- */
-static inline u32 dv_hdr10_l1_build_p81_rpu(
-	const struct dv_hdr10_l1_rpu_params *p,
-	u8 *out_buf, u32 out_cap)
+static inline void dv_hdr10_l1_write_identity(struct dv_l1_bsw *w)
 {
-	u8 rbsp[204];
-	u32 rbsp_total, raw_len, i, out_len = 0, zeros = 0;
+	u32 i;
 
-	if (!p || !out_buf || out_cap < 200)
-		return 0;
+	for (i = 0; i < 3; i++) {
+		dv_l1_bsw_put_ue(w, 0);    /* num_pivots_minus2 */
+		dv_l1_bsw_putn(w, 0, 10);
+		dv_l1_bsw_putn(w, 1023, 10);
+	}
+	dv_l1_bsw_put_ue(w, 0);        /* num_x_partitions_minus1 */
+	dv_l1_bsw_put_ue(w, 0);        /* num_y_partitions_minus1 */
 
-	rbsp_total = dv_hdr10_l1_build_p81_rbsp(p, rbsp, sizeof(rbsp));
-	if (rbsp_total <= 4)
+	/* 3 channels identity polynomial y = 0 + 1*x */
+	for (i = 0; i < 3; i++) {
+		dv_l1_bsw_put_ue(w, 0);    /* mapping_idc */
+		dv_l1_bsw_put_ue(w, 0);    /* poly_order_minus1 */
+		dv_l1_bsw_put1(w, 0);      /* linear_interp_flag */
+		dv_l1_bsw_put_se(w, 0);
+		dv_l1_bsw_putn(w, 0, 23);
+		dv_l1_bsw_put_se(w, 1);
+		dv_l1_bsw_putn(w, 0, 23);
+	}
+}
+
+static inline u32 dv_hdr10_l1_build_p81_rbsp(
+	const struct dv_hdr10_l1_rpu_params *p, u8 *out_buf, u32 out_cap)
+{
+	return dv_hdr10_l1_build_rbsp(p, out_buf, out_cap,
+				     dv_hdr10_l1_write_identity);
+}
+
+/* Wrap the Amlogic parser's RBSP as Annex B UNSPEC62, escaping the payload. */
+static inline u32 dv_l1_rbsp_to_nalu(const u8 *rbsp, u32 rbsp_total,
+				    u8 *out_buf, u32 out_cap)
+{
+	u32 i, out_len = 0, zeros = 0;
+
+	if (rbsp_total <= 4 || !out_buf || out_cap < 6)
 		return 0;
-	raw_len = rbsp_total - 4;
 
 	/* Emit Annex-B start code + HEVC UNSPEC62 NAL header (0x7C 0x01) */
 	out_buf[out_len++] = 0x00;
@@ -1527,8 +1636,8 @@ static inline u32 dv_hdr10_l1_build_p81_rpu(
 	out_buf[out_len++] = 0x01;
 
 	/* HEVC start-code emulation prevention (00 00 00..03 -> 00 00 03 xx) */
-	for (i = 0; i < raw_len; i++) {
-		u8 b = rbsp[4 + i];
+	for (i = 4; i < rbsp_total; i++) {
+		u8 b = rbsp[i];
 
 		if (zeros == 2 && b <= 0x03) {
 			if (out_len >= out_cap)
@@ -1546,6 +1655,15 @@ static inline u32 dv_hdr10_l1_build_p81_rpu(
 	}
 
 	return out_len;
+}
+
+static inline u32 dv_hdr10_l1_build_p81_rpu(
+	const struct dv_hdr10_l1_rpu_params *p, u8 *out_buf, u32 out_cap)
+{
+	u8 rbsp[DV_HDR10_L1_RPU_MAX_BYTES];
+	u32 size = dv_hdr10_l1_build_p81_rbsp(p, rbsp, sizeof(rbsp));
+
+	return dv_l1_rbsp_to_nalu(rbsp, size, out_buf, out_cap);
 }
 
 #endif /* _DV_HDR10_L1_H_ */

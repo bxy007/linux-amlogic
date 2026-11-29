@@ -20,7 +20,7 @@
 extern int hdr_policy_process(
 	struct vinfo_s *vinfo,
 	enum hdr_type_e *source_format,
-	enum vd_path_e vd_path);
+	enum vd_path_e vd_path, bool original);
 extern void hdmi_packet_process(
 	int signal_change_flag,
 	struct vinfo_s *vinfo,

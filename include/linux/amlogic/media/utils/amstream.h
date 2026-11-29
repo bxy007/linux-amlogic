@@ -657,6 +657,32 @@ struct usr_crc_info_t {
 #define AMSTREAM_SET_PTR_AUDIO_INFO 0x300
 #define AMSTREAM_SET_PTR_CONFIGS 0x301
 #define AMSTREAM_SET_PTR_HDR10P_DATA 0x302
+#define AMSTREAM_SET_PTR_DYN_HDR_DATA 0x303
+
+#define AML_DYN_HDR_SIDECAR_MAGIC 0x44484452U /* 'DHDR' */
+#define AML_DYN_HDR_SIDECAR_VERSION 1U
+#define AML_DYN_HDR_MAX_PAYLOAD 512U
+
+/*
+ * Header followed by HDR10+ T.35 then CUVA T.35. Bound to a write of
+ * expected_write_size bytes by the same task and in the specified epoch.
+ * An all-empty record with expected_write_size == 0 cancels a staged packet.
+ */
+struct aml_dyn_hdr_sidecar_v1 {
+	u32 magic;
+	u32 version;
+	u32 session_epoch;
+	u32 expected_write_size;
+	u8  transfer_characteristic;
+	u8  present_mask;
+	u16 hdr10plus_size;
+	u16 cuva_size;
+	u8 presentation_index; /* zero-based visible frame within the write */
+	u8 reserved;
+};
+
+#define AMSTREAM_GET_HDR_SESSION_COOKIE 0x870
+#define AMSTREAM_GET_HDR_SESSION_EPOCH  0x871
 
 /*  amstream get cmd */
 #define AMSTREAM_GET_SUB_LENGTH 0x800
