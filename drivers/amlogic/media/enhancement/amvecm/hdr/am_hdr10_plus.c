@@ -16,6 +16,7 @@
  */
 
 /* Standard Linux headers */
+#include <linux/amlogic/media/vfm/av1_aux.h>
 #include <linux/types.h>
 #include <linux/init.h>
 #include <linux/module.h>
@@ -93,16 +94,19 @@ struct vframe_hdr_plus_sei hdr_plus_sei;
 int GetBits(char buffer[], int totbitoffset, int *info, int bytecount,
 	int numbits)
 {
-	int inf;
+	u32 inf;
 	int  bitoffset  = (totbitoffset & 0x07);/*bit from start of byte*/
 	long byteoffset = (totbitoffset >> 3);/*byte from start of buffer*/
 	int  bitcounter = numbits;
-	static char *curbyte;
+	const u8 *curbyte;
 
-	if ((byteoffset) + ((numbits + bitoffset) >> 3) > bytecount)
+	if (totbitoffset < 0 || numbits < 0 || numbits > 32 ||
+	    bytecount <= 0 || (u64)totbitoffset + numbits > (u64)bytecount * 8) {
+		*info = 0;
 		return -1;
+	}
 
-	curbyte = &(buffer[byteoffset]);
+	curbyte = (const u8 *)buffer + byteoffset;
 	bitoffset = 7 - bitoffset;
 	inf = 0;
 
@@ -123,7 +127,7 @@ int GetBits(char buffer[], int totbitoffset, int *info, int bytecount,
 	return bitcounter;
 }
 
-void parser_hdr10_plus_medata(char *metadata, uint32_t size)
+static bool parser_hdr10_plus_medata(char *metadata, uint32_t size)
 {
 	int totbitoffset = 0;
 	int value = 0;
@@ -299,6 +303,9 @@ void parser_hdr10_plus_medata(char *metadata, uint32_t size)
 
 		num_col_tsdapl = value;
 
+		if (num_row_tsdapl > ARRAY_SIZE(hdr_plus_sei.tgt_sys_disp_act_pk_lumi) ||
+		    num_col_tsdapl > ARRAY_SIZE(hdr_plus_sei.tgt_sys_disp_act_pk_lumi[0]))
+			goto invalid;
 		for (i = 0; i < num_row_tsdapl; i++) {
 			for (j = 0; j < num_col_tsdapl; j++) {
 				GetBits(metadata, totbitoffset,
@@ -389,6 +396,9 @@ void parser_hdr10_plus_medata(char *metadata, uint32_t size)
 
 		num_col_m_d_a_p_l = value;
 
+		if (num_row_m_d_a_p_l > ARRAY_SIZE(hdr_plus_sei.mast_disp_act_pk_lumi) ||
+		    num_col_m_d_a_p_l > ARRAY_SIZE(hdr_plus_sei.mast_disp_act_pk_lumi[0]))
+			goto invalid;
 		for (i = 0; i < num_row_m_d_a_p_l; i++) {
 			for (j = 0; j < num_col_m_d_a_p_l; j++) {
 				GetBits(metadata, totbitoffset,
@@ -464,6 +474,12 @@ void parser_hdr10_plus_medata(char *metadata, uint32_t size)
 				sei_md_bits.len_color_saturation_weight;
 		}
 	}
+	if (num_win && (u64)totbitoffset <= (u64)size * 8)
+		return true;
+
+invalid:
+	memset(&hdr_plus_sei, 0, sizeof(hdr_plus_sei));
+	return false;
 }
 
 void cuva_metadata_bits_parse(struct cuva_md_bits_s *md_bits)
@@ -896,8 +912,8 @@ static int parse_sei(char *sei_buf, uint32_t size)
 					p_sei[3] == 0x00 &&
 					p_sei[4] == 0x01 &&
 					p_sei[5] == 0x04) {
-						ret = 1;
-						parser_hdr10_plus_medata(p_sei, payload_size);
+						if (parser_hdr10_plus_medata(p_sei, payload_size))
+							ret = 1;
 					}
 				else if (p_sei[0] == 0x26 &&
 					p_sei[1] == 0x00 &&
@@ -1076,18 +1092,14 @@ static void hdr10_plus_vf_md_parse(struct vframe_s *vf)
 void parser_dynmic_metadata(struct vframe_s *vf)
 {
 	struct provider_aux_req_s req;
-	char *p;
-	unsigned int size = 0;
-	unsigned int type = 0;
-	int i;
-	int j;
-	char *meta_buf;
-	int len;
-if (vf) {
+	const u8 *data;
+	u32 remaining;
+	u32 size;
+	struct av1_aux_record record;
 
-	if (vf->source_type == VFRAME_SOURCE_TYPE_HDMI)
+	if (vf && vf->source_type == VFRAME_SOURCE_TYPE_HDMI)
 		hdr10_plus_vf_md_parse(vf);
-	else if (vf->source_type == VFRAME_SOURCE_TYPE_OTHERS) {
+	else if (vf && vf->source_type == VFRAME_SOURCE_TYPE_OTHERS) {
 		req.vf = vf;
 		req.bot_flag = 0;
 		req.aux_buf = NULL;
@@ -1121,70 +1133,33 @@ if (vf) {
 				(void *)&req);
 		}
 
-		if (req.aux_buf && req.aux_size &&
+		if (req.aux_buf && req.aux_size > 0 &&
 			(debug_csc & 0x10)) {
-			meta_buf = req.aux_buf;
 			pr_csc(0x10,
 				"%s vf signal format = %d source_type = %d metadata(%d):\n",
 				__func__, get_vframe_src_fmt(vf),
 				vf->source_type, req.aux_size);
-			// for (i = 0; i < req.aux_size + 8; i += 8) {
-			// 	len = req.aux_size - i;
-			// 	if (len < 8) {
-			// 		pr_csc(0x10, "\t i = %02d", i);
-			// 		for (j = 0; j < len; j++)
-			// 			pr_csc(0x10,
-			// 			"%02x ", meta_buf[i + j]);
-			// 		pr_csc(0x10, "\n");
-			// 	} else {
-			// 		pr_csc(0x10,
-			// 			"\t i = %02d: %02x %02x %02x %02x %02x %02x %02x %02x\n",
-			// 			i,
-			// 			meta_buf[i],
-			// 			meta_buf[i + 1],
-			// 			meta_buf[i + 2],
-			// 			meta_buf[i + 3],
-			// 			meta_buf[i + 4],
-			// 			meta_buf[i + 5],
-			// 			meta_buf[i + 6],
-			// 			meta_buf[i + 7]);
-			// 	}
-			// }
 		}
-		if (req.aux_buf && req.aux_size) {
-			p = req.aux_buf;
+		if (req.aux_buf && req.aux_size > 0) {
+			data = (const u8 *)req.aux_buf;
+			remaining = req.aux_size;
 			vf->src_fmt.md_size = 0;
-			while (p < req.aux_buf
-				+ req.aux_size - 8) {
-				size = *p++;
-				size = (size << 8) | *p++;
-				size = (size << 8) | *p++;
-				size = (size << 8) | *p++;
-				type = *p++;
-				type = (type << 8) | *p++;
-				type = (type << 8) | *p++;
-				type = (type << 8) | *p++;
-				pr_csc(0x10, "SEI size %u type 0x%08x signal_type 0x%08x\n",
-				size, type, vf->signal_type);
-				if (type == 0x02000000 && parse_sei(p, size) == 1) {
-					vf->src_fmt.fmt = VFRAME_SIGNAL_FMT_HDR10PLUS;
-				} else if ((type & 0xffff0000) == 0x14000000) {
-					if (p[0] == 0xB5 &&
-						p[1] == 0x00 &&
-						p[2] == 0x3C &&
-						p[3] == 0x00 &&
-						p[4] == 0x01 &&
-						p[5] == 0x04) {
-							parser_hdr10_plus_medata(p, size);
-							vf->src_fmt.fmt = VFRAME_SIGNAL_FMT_HDR10PLUS;
-					}
-				}
+			while (av1_aux_next(&data, &remaining, &record)) {
+				char *payload = (char *)record.payload;
 
-				p += size;
+				pr_csc(0x10, "SEI size %u type 0x%08x signal_type 0x%08x\n",
+				       record.size, record.type, vf->signal_type);
+				if (record.type == 0x02000000 && record.size >= 2 &&
+				    parse_sei(payload, record.size) == 1) {
+					vf->src_fmt.fmt = VFRAME_SIGNAL_FMT_HDR10PLUS;
+				} else if (av1_aux_is_hdr10plus(&record) &&
+					   parser_hdr10_plus_medata(payload,
+							av1_aux_payload_size(&record))) {
+					vf->src_fmt.fmt = VFRAME_SIGNAL_FMT_HDR10PLUS;
+				}
 			}
 		}
 	}
-}
 	if (debug_hdr >= 1)
 		debug_hdr--;
 }

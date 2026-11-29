@@ -31,6 +31,7 @@
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/ctype.h>
+#include <linux/amlogic/media/vfm/av1_aux.h>
 #include <linux/amlogic/media/frame_sync/ptsserv.h>
 #include <linux/amlogic/media/frame_sync/timestamp.h>
 #include <linux/amlogic/media/frame_sync/tsync.h>
@@ -6885,10 +6886,13 @@ static void video_vf_unreg_provider(void)
 			memcpy(&tmp->pic_mode, &cur_dispbuf->pic_mode,
 				sizeof(struct vframe_pic_mode_s));
 			vf_local_ext = *tmp;
+			vframe_detach_av1_aux(&vf_local_ext);
 			vf_local = *cur_dispbuf;
+			vframe_detach_av1_aux(&vf_local);
 			vf_local.vf_ext = (void *)&vf_local_ext;
 		} else {
 			vf_local = *cur_dispbuf;
+			vframe_detach_av1_aux(&vf_local);
 		}
 		cur_dispbuf = &vf_local;
 		cur_dispbuf->video_angle = 0;
@@ -6905,6 +6909,7 @@ static void video_vf_unreg_provider(void)
 			cur_dispbuf2 = NULL;
 		else if (cur_dispbuf2 != NULL) {
 			vf_local2 = *cur_dispbuf2;
+			vframe_detach_av1_aux(&vf_local2);
 			el_vf = &vf_local2;
 		}
 		cur_dispbuf2 = NULL;
@@ -6930,6 +6935,7 @@ static void video_vf_unreg_provider(void)
 #endif
 		if (cur_pipbuf) {
 			local_pip = *cur_pipbuf;
+			vframe_detach_av1_aux(&local_pip);
 			cur_pipbuf = &local_pip;
 			cur_pipbuf->video_angle = 0;
 		}
@@ -7080,10 +7086,13 @@ static void video_vf_light_unreg_provider(int need_keep_frame)
 			memcpy(&tmp->pic_mode, &cur_dispbuf->pic_mode,
 				sizeof(struct vframe_pic_mode_s));
 			vf_local_ext = *tmp;
+			vframe_detach_av1_aux(&vf_local_ext);
 			vf_local = *cur_dispbuf;
+			vframe_detach_av1_aux(&vf_local);
 			vf_local.vf_ext = (void *)&vf_local_ext;
 		} else {
 			vf_local = *cur_dispbuf;
+			vframe_detach_av1_aux(&vf_local);
 		}
 		cur_dispbuf = &vf_local;
 	}
@@ -7351,10 +7360,13 @@ static void pip_vf_unreg_provider(void)
 			memcpy(&tmp->pic_mode, &cur_pipbuf->pic_mode,
 				sizeof(struct vframe_pic_mode_s));
 			local_pip_ext = *tmp;
+			vframe_detach_av1_aux(&local_pip_ext);
 			local_pip = *cur_pipbuf;
+			vframe_detach_av1_aux(&local_pip);
 			local_pip.vf_ext = (void *)&local_pip_ext;
 		} else {
 			local_pip = *cur_pipbuf;
+			vframe_detach_av1_aux(&local_pip);
 		}
 		cur_pipbuf = &local_pip;
 		cur_pipbuf->video_angle = 0;
@@ -7458,10 +7470,13 @@ static void pip_vf_light_unreg_provider(int need_keep_frame)
 			memcpy(&tmp->pic_mode, &cur_pipbuf->pic_mode,
 				sizeof(struct vframe_pic_mode_s));
 			local_pip_ext = *tmp;
+			vframe_detach_av1_aux(&local_pip_ext);
 			local_pip = *cur_pipbuf;
+			vframe_detach_av1_aux(&local_pip);
 			local_pip.vf_ext = (void *)&local_pip_ext;
 		} else {
 			local_pip = *cur_pipbuf;
+			vframe_detach_av1_aux(&local_pip);
 		}
 		cur_pipbuf = &local_pip;
 	}
@@ -7580,8 +7595,10 @@ EXPORT_SYMBOL(di_unreg_notify);
 static int check_media_sei(char *sei, u32 sei_size, u32 sei_type)
 {
 	int ret = 0;
-	char *p;
-	u32 type = 0, size;
+	const u8 *p;
+	const u8 *data = (const u8 *)sei;
+	struct av1_aux_record record;
+	u32 type;
 	unsigned char nal_type;
 	unsigned char sei_payload_type = 0;
 	unsigned char sei_payload_size = 0;
@@ -7594,36 +7611,29 @@ static int check_media_sei(char *sei, u32 sei_size, u32 sei_type)
 	if (!sei || sei_size <= 8)
 		return ret;
 
-	p = sei;
-	while (p < sei + sei_size - 8) {
-		size = get_unaligned_be32(p);
-		p += 4;
-		type = get_unaligned_be32(p);
-		p += 4;
-
+	while (av1_aux_next(&data, &sei_size, &record)) {
+		type = record.type;
+		p = record.payload;
 		if (((sei_type == DV_SEI || sei_type == HDR10P) &&
-			sei_type == type) ||
-			(sei_type == DV_AV1_SEI &&
-			sei_type == (type & 0xffff0000))) {
+		     sei_type == type && record.size) ||
+		    (sei_type == DV_AV1_SEI && av1_aux_dovi_rpu_size(&record)) ||
+		    (sei_type == HDR10P && av1_aux_is_hdr10plus(&record))) {
 			ret = 1;
 			break;
 		} else if ((sei_type == DV_SEI) && type == HDR10P) {
 			/* check DVB/ATSC as DV */
-			if (p >= sei + sei_size - 12)
-				break;
+			if (record.size < 12)
+				continue;
 			nal_type = ((*p) & 0x7E) >> 1;
 			if (nal_type == PREFIX_SEI_NUT) {
 				sei_payload_type = *(p + 2);
 				sei_payload_size = *(p + 3);
 				if (sei_payload_type == SEI_ITU_T_T35 &&
-				    sei_payload_size >= 8) {
-					country_code = *(p + 4);
-					provider_code = (*(p + 5) << 8) |
-							*(p + 6);
-					user_id = (*(p + 7) << 24) |
-						(*(p + 8) << 16) |
-						(*(p + 9) << 8) |
-						(*(p + 10));
+				    sei_payload_size >= 8 &&
+				    sei_payload_size <= record.size - 4) {
+					country_code = p[4];
+					provider_code = get_unaligned_be16(p + 5);
+					user_id = get_unaligned_be32(p + 7);
 					user_type_code = *(p + 11);
 					if (country_code == 0xB5 &&
 					    ((provider_code ==
@@ -7642,7 +7652,6 @@ static int check_media_sei(char *sei, u32 sei_size, u32 sei_type)
 				}
 			}
 		}
-		p += size;
 	}
 	return ret;
 }
@@ -7693,7 +7702,7 @@ s32 update_vframe_src_fmt(
 			vf->src_fmt.play_id);
 		if (sei && size > 15) {
 			p = (char *)sei;
-			for (i = 0; i < size; i += 16)
+			for (i = 0; i + 16 <= size; i += 16)
 				pr_info("%02x %02x %02x %02x  %02x %02x %02x %02x  %02x %02x %02x %02x  %02x %02x %02x %02x\n",
 					p[i],
 					p[i + 1],

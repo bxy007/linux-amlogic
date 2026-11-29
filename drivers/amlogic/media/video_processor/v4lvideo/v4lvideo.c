@@ -1988,6 +1988,8 @@ static int vidioc_dqbuf(struct file *file, void *priv, struct v4l2_buffer *p)
 		canvas_to_addr(&file_private_data->vf);
 	}
 
+	vframe_detach_av1_aux(&file_private_data->vf);
+	vframe_detach_av1_aux(&file_private_data->vf_ext);
 	file_private_data->vf.src_fmt.md_buf = file_private_data->md.p_md;
 	file_private_data->vf.src_fmt.comp_buf = file_private_data->md.p_comp;
 	file_private_data->v4l_inst_id = dev->inst;

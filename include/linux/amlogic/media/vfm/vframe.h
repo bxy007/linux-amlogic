@@ -104,6 +104,7 @@
 #define VFRAME_FLAG_DI_PW_N_LOCAL		0x200000
 #define VFRAME_FLAG_DI_PW_N_EXT			0x400000
 #define VFRAME_FLAG_HF				0x800000 /*HF*/
+#define VFRAME_FLAG_AV1_AUX			0x1000000
 #define VFRAME_FLAG_DROP_FRAME		0x80000000
 
 /* need check folllowing bits when toggle frame, to trigger property change */
@@ -608,6 +609,18 @@ struct vframe_s {
 	u32 hdr10_l1_session;
 	u64 hdr10_l1_frame_id;
 } /*vframe_t */;
+
+/* Detach borrowed decoder metadata from a copy that can outlive its owner. */
+static inline void vframe_detach_av1_aux(struct vframe_s *vf)
+{
+	if (!(vf->flag & VFRAME_FLAG_AV1_AUX))
+		return;
+	vf->flag &= ~VFRAME_FLAG_AV1_AUX;
+	vf->src_fmt.sei_ptr = NULL;
+	vf->src_fmt.sei_size = 0;
+	vf->hdr10p_data_buf = NULL;
+	vf->hdr10p_data_size = 0;
+}
 
 #if 0
 struct vframe_prop_s *vdin_get_vframe_prop(u32 index);

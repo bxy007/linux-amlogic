@@ -165,10 +165,13 @@ static void common_vf_unreg_provider(struct video_recv_s *ins)
 			memcpy(&tmp->pic_mode, &ins->cur_buf->pic_mode,
 				sizeof(struct vframe_pic_mode_s));
 			ins->local_buf_ext = *tmp;
-		ins->local_buf = *ins->cur_buf;
+			vframe_detach_av1_aux(&ins->local_buf_ext);
+			ins->local_buf = *ins->cur_buf;
+			vframe_detach_av1_aux(&ins->local_buf);
 			ins->local_buf.vf_ext = (void *)&ins->local_buf_ext;
 		} else {
 			ins->local_buf = *ins->cur_buf;
+			vframe_detach_av1_aux(&ins->local_buf);
 		}
 		ins->cur_buf = &ins->local_buf;
 	}
@@ -237,6 +240,7 @@ static void common_vf_light_unreg_provider(
 
 	if (ins->cur_buf) {
 		ins->local_buf = *ins->cur_buf;
+		vframe_detach_av1_aux(&ins->local_buf);
 		ins->cur_buf = &ins->local_buf;
 	}
 	spin_unlock_irqrestore(&ins->lock, flags);

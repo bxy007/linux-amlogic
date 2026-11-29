@@ -8546,6 +8546,7 @@ int amvecm_matrix_process(
 				~PROC_FLAG_FORCE_PROCESS;
 			memcpy(&last_vf_backup[vd_path], vf,
 			       sizeof(struct vframe_s));
+			vframe_detach_av1_aux(&last_vf_backup[vd_path]);
 			last_vf[vd_path] = &last_vf_backup[vd_path];
 			last_vf_signal_type[vd_path] = vf->signal_type;
 			null_vf_cnt[vd_path] = 0;

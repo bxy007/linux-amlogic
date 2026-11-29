@@ -96,7 +96,7 @@ static inline __attribute__((always_inline)) void dv_l1_neon_row16(
 void dv_hdr10_l1_neon_scan_strip(
 	const uint8_t *y_plane, const uint8_t *uv_plane,
 	uint32_t y_stride, uint32_t uv_stride,
-	uint32_t x0, uint32_t x1, uint32_t r_start, uint32_t r_end,
+	uint32_t x0, uint32_t x1, uint32_t r_start, uint32_t r_end, uint32_t row_step,
 	int32_t c_y, int32_t y_off, int32_t y_bias_plus512,
 	int32_t c_vr, int32_t c_ug, int32_t c_vg, int32_t c_ub,
 	bool uv_is_nv12,
@@ -115,7 +115,7 @@ void dv_hdr10_l1_neon_scan_strip(
 	uint16_t abs_min = *abs_min_io;
 	uint32_t r, c;
 
-	for (r = r_start; r < r_end; r += 2) {
+	for (r = r_start; r < r_end; r += row_step) {
 		const uint8_t *ry0 = y_plane + (size_t)r * y_stride;
 		const uint8_t *ry1 = ry0 + y_stride;
 		const uint8_t *ruv = uv_plane + (size_t)(r >> 1) * uv_stride;

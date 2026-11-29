@@ -216,8 +216,9 @@ int dv_hdr10_l1_want_dw_mode(u32 signal_type, int w, int h, u32 frame_dur,
 u32 dv_hdr10_l1_session_begin(void);
 void dv_hdr10_l1_session_end(u32 session_id);
 u32 dv_hdr10_l1_current_reset_seq(void);
-void dv_hdr10_l1_analyze_vframe(struct vframe_s *vf, u32 session_id,
-				u64 frame_id, u32 enqueue_seq, int dw_ratio);
+bool dv_hdr10_l1_analyze_vframe(struct vframe_s *vf, u32 session_id,
+				u64 frame_id, u32 enqueue_seq, int dw_ratio,
+				bool backlogged);
 void dv_hdr10_l1_reset(void);
 #else
 static inline int dv_hdr10_l1_want_dw_mode(u32 signal_type, int w, int h,
@@ -237,11 +238,12 @@ static inline u32 dv_hdr10_l1_current_reset_seq(void)
 {
 	return 0;
 }
-static inline void dv_hdr10_l1_analyze_vframe(struct vframe_s *vf,
+static inline bool dv_hdr10_l1_analyze_vframe(struct vframe_s *vf,
 					      u32 session_id,
 					      u64 frame_id, u32 enqueue_seq,
-					      int dw_ratio)
+					      int dw_ratio, bool backlogged)
 {
+	return false;
 }
 static inline void dv_hdr10_l1_reset(void)
 {
