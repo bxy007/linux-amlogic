@@ -1,2 +1,3 @@
 # amlogic Header export list
+header-y += amdolby_vision_uapi.h
 header-y += msync.h

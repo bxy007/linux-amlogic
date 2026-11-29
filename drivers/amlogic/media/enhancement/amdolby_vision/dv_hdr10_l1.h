@@ -1221,6 +1221,46 @@ static inline u32 dv_l1_crc32_mpeg2(const u8 *data, u32 len)
 	return crc;
 }
 
+static inline void dv_hdr10_l1_normalize_rpu_params(
+	struct dv_hdr10_l1_rpu_params *p)
+{
+	u16 min_pq, avg_pq, max_pq, src_min, src_max;
+
+	if (!p)
+		return;
+
+	min_pq = (p->min_pq > 4095) ? 4095 : p->min_pq;
+	avg_pq = (p->avg_pq > 4095) ? 4095 : p->avg_pq;
+	max_pq = (p->max_pq > 4095) ? 4095 : p->max_pq;
+	if (avg_pq < min_pq)
+		avg_pq = min_pq;
+	if (max_pq < avg_pq)
+		max_pq = avg_pq;
+
+	src_min = (p->source_min_pq > 4095) ? 4095 : p->source_min_pq;
+	src_max = (p->source_max_pq > 4095) ? 4095 : p->source_max_pq;
+	if (src_max < max_pq)
+		src_max = max_pq;
+	if (src_max < 2081) /* >= 100 nit floor */
+		src_max = 3079;
+	if (src_min > src_max)
+		src_min = 0;
+
+	p->min_pq = min_pq;
+	p->avg_pq = avg_pq;
+	p->max_pq = max_pq;
+	p->source_min_pq = src_min;
+	p->source_max_pq = src_max;
+	p->active_left = (p->active_left > 8191) ? 8191 : p->active_left;
+	p->active_right = (p->active_right > 8191) ? 8191 : p->active_right;
+	p->active_top = (p->active_top > 8191) ? 8191 : p->active_top;
+	p->active_bottom = (p->active_bottom > 8191) ? 8191 : p->active_bottom;
+	if (!p->max_dml)
+		p->max_dml = 1000;
+	if (!p->min_dml)
+		p->min_dml = 50;
+}
+
 /*
  * Build a raw RBSP Profile 8.1 RPU buffer directly matching what Amlogic
  * dovi5.ko / dovi.ko metadata_parser_process() expects (no 0x7C NAL header

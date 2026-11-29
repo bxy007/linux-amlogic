@@ -50,7 +50,9 @@
 #include <linux/dma-contiguous.h>
 #include <linux/amlogic/iomap.h>
 #include <linux/poll.h>
+#include <linux/compat.h>
 #include <linux/workqueue.h>
+#include <uapi/linux/amlogic/amdolby_vision_uapi.h>
 #include "amdolby_vision.h"
 #include "dv5_compat_abi.h"
 
@@ -517,7 +519,32 @@ MODULE_PARM_DESC(xbmc_dv_sdr_src_max_nits, "\n xbmc_dv_sdr_src_max_nits\n");
  *   mode = 2: shadow compare against native DV L1 + active on HDR10
  */
 static u32 xbmc_dv_hdr10_l1_mode = 0;
-module_param(xbmc_dv_hdr10_l1_mode, uint, 0664);
+static bool dv_l1_mode_reparse_pending;
+static void dv_l1_on_mode_change(u32 prev_mode, u32 new_mode);
+
+static int xbmc_dv_hdr10_l1_mode_set(const char *val, const struct kernel_param *kp)
+{
+	u32 prev = READ_ONCE(xbmc_dv_hdr10_l1_mode);
+	u32 next;
+	int ret = param_set_uint(val, kp);
+
+	if (ret)
+		return ret;
+	next = READ_ONCE(xbmc_dv_hdr10_l1_mode);
+	if (next > 2) {
+		WRITE_ONCE(xbmc_dv_hdr10_l1_mode, prev);
+		return -EINVAL;
+	}
+	if (next != prev)
+		dv_l1_on_mode_change(prev, next);
+	return 0;
+}
+
+static const struct kernel_param_ops xbmc_dv_hdr10_l1_mode_ops = {
+	.set = xbmc_dv_hdr10_l1_mode_set,
+	.get = param_get_uint,
+};
+module_param_cb(xbmc_dv_hdr10_l1_mode, &xbmc_dv_hdr10_l1_mode_ops, &xbmc_dv_hdr10_l1_mode, 0664);
 MODULE_PARM_DESC(xbmc_dv_hdr10_l1_mode,
 		 "\n 0:off 1:HDR10->P8.1 dynamic L1 2:shadow DV compare + active HDR10\n");
 
@@ -639,12 +666,39 @@ struct dv_l1_meta_slot {
 	u32 session;
 	u64 frame_id;
 	u32 seq;
+	struct dv_hdr10_l1_rpu_params rpu;
+	u16 rpu_rbsp_len;
+	u8 rpu_rbsp[AMDV_SYNTH_RPU_MAX_BYTES];
 };
 static struct dv_l1_meta_slot dv_l1_meta_slots[2];
 static struct dv_l1_meta_slot dv_l1_pending_setting_id;
 static bool dv_l1_pending_setting_aborted;
 static char *synth_snap_md_buf;
 static char *synth_snap_comp_buf;
+
+struct dv_out_meta_state {
+	bool valid;
+	bool synth_active;
+	bool legacy_vs10;
+	bool synth_fallback;
+	bool lldv;
+	bool tunnel;
+	u8 source_kind;
+	u8 output_mode;
+	u8 l1_mode;
+	u32 output_generation;
+	u32 meta_seq;
+	u32 session_id;
+	u64 frame_id;
+	u16 video_width;
+	u16 video_height;
+	struct dv_hdr10_l1_rpu_params rpu;
+	u16 rpu_rbsp_len;
+	u8 rpu_rbsp[AMDV_SYNTH_RPU_MAX_BYTES];
+};
+static struct dv_out_meta_state dv_pending_out_meta;
+static struct dv_out_meta_state dv_applied_out_meta;
+static u32 dv_out_meta_seq;
 
 static void dv_l1_invalidate_meta_for_session_locked(u32 sid);
 static bool dv_l1_active_synth_valid(const struct vframe_s *vf);
@@ -4910,6 +4964,27 @@ static bool apply_stb_core_settings
       dv_core_output_mode = cur_cp_frame.output_mode;
     }
     WRITE_ONCE(dv_l1_applied_setting_from_synth, dv_l1_pending_setting_id.is_synth);
+    if ((mask & 4) && programming_allowed &&
+        dv_pending_out_meta.valid &&
+        new_dovi_setting.dst_format == FORMAT_DOVI &&
+        dovi_setting_video_flag &&
+        !(new_dovi_setting.dovi_ll_enable && READ_ONCE(xbmc_dv_hdr10_for_dv_ll))) {
+      dv_out_meta_seq++;
+      if (dv_out_meta_seq == 0)
+        dv_out_meta_seq = 1;
+      dv_applied_out_meta = dv_pending_out_meta;
+      dv_applied_out_meta.meta_seq = dv_out_meta_seq;
+      dv_applied_out_meta.output_generation = cur_cp_frame.output_generation;
+      dv_applied_out_meta.output_mode = (u8)cur_cp_frame.output_mode;
+      dv_applied_out_meta.video_width = (u16)min_t(u32, new_dovi_setting.video_width, 0xffffU);
+      dv_applied_out_meta.video_height = (u16)min_t(u32, new_dovi_setting.video_height, 0xffffU);
+      dv_applied_out_meta.lldv = new_dovi_setting.dovi_ll_enable != 0;
+      dv_applied_out_meta.tunnel =
+        (cur_cp_frame.output_mode == DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL) &&
+        !new_dovi_setting.dovi_ll_enable;
+    } else {
+      memset(&dv_applied_out_meta, 0, sizeof(dv_applied_out_meta));
+    }
   }
   spin_unlock(&dv_l1_cache_lock);
   spin_unlock_irqrestore(&dv_output_lock, output_flags);
@@ -5539,6 +5614,10 @@ static void dv_enable_locked(int enable)
 		dolby_vision_on_count = 0;
 		dolby_vision_enable = 0;
 		cur_csc_type[VD1_PATH] = VPP_MATRIX_NULL;
+		spin_lock(&dv_l1_cache_lock);
+		memset(&dv_pending_out_meta, 0, sizeof(dv_pending_out_meta));
+		memset(&dv_applied_out_meta, 0, sizeof(dv_applied_out_meta));
+		spin_unlock(&dv_l1_cache_lock);
 
 		// clean mute flag for next time dv on
 		dolby_vision_flags &= ~FLAG_MUTE;
@@ -7024,7 +7103,10 @@ static int dv_hdr10_l1_parse_rpu(struct vframe_s *vf,
 				 const struct hdr10_parameter *hp,
 				 int *total_comp_size,
 				 int *total_md_size,
-				 int *out_next_id)
+				 int *out_next_id,
+				 struct dv_hdr10_l1_rpu_params *out_rp,
+				 u8 *out_rbsp,
+				 u16 *out_rbsp_len)
 {
 	struct dv_hdr10_l1_rpu_params rp;
 	u8 rpu_buf[DV_HDR10_L1_RPU_MAX_BYTES];
@@ -7093,6 +7175,7 @@ static int dv_hdr10_l1_parse_rpu(struct vframe_s *vf,
 	rp.scene_refresh = st->scene_cut ? 1 : 0;
 	dv_hdr10_l1_l9_from_mdcv(&rp, mdc);
 	rp.full_range = st->full_range ? 1 : 0;
+	dv_hdr10_l1_normalize_rpu_params(&rp);
 
 	/*
 	 * dovi5/dovi metadata_parser_process() skips [0..4] (00 00 00 01 19)
@@ -7138,6 +7221,18 @@ static int dv_hdr10_l1_parse_rpu(struct vframe_s *vf,
 	*out_next_id = next_id;
 	*total_comp_size = comp_size;
 	*total_md_size = md_size;
+	if (out_rp)
+		*out_rp = rp;
+	if (out_rbsp && out_rbsp_len) {
+		u32 raw_len = rpu_len - 4;
+
+		if (raw_len <= AMDV_SYNTH_RPU_MAX_BYTES) {
+			memcpy(out_rbsp, rpu_buf + 4, raw_len);
+			*out_rbsp_len = (u16)raw_len;
+		} else {
+			*out_rbsp_len = 0;
+		}
+	}
 	return 0;
 }
 
@@ -8353,6 +8448,27 @@ static void dv_l1_invalidate_meta_for_session_locked(u32 sid)
 		last_total_md_size = 0;
 		last_total_comp_size = 0;
 	}
+	if (sid == 0 || dv_pending_out_meta.session_id == sid ||
+	    dv_pending_out_meta.session_id == 0)
+		memset(&dv_pending_out_meta, 0, sizeof(dv_pending_out_meta));
+	if (sid == 0 || dv_applied_out_meta.session_id == sid ||
+	    dv_applied_out_meta.session_id == 0)
+		memset(&dv_applied_out_meta, 0, sizeof(dv_applied_out_meta));
+}
+
+static void dv_l1_on_mode_change(u32 prev_mode, u32 new_mode)
+{
+	unsigned long flags;
+
+	(void)prev_mode;
+	spin_lock_irqsave(&dv_l1_cache_lock, flags);
+	if (new_mode == 0) {
+		dv_l1_clear_last_synth_locked();
+		dv_l1_invalidate_meta_for_session_locked(0);
+	}
+	WRITE_ONCE(dv_l1_mode_reparse_pending, true);
+	spin_unlock_irqrestore(&dv_l1_cache_lock, flags);
+	dolby_vision_set_toggle_flag(1);
 }
 
 static bool dv_l1_same_synth(const struct dv_l1_meta_slot *a,
@@ -8479,6 +8595,7 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 	bool hdr10_keep_synth = false;
 	bool used_synth_md = false;
 	bool synth_fallback = false;
+	bool is_true_hdr10_src = false;
 	struct dv_l1_meta_slot synth_expected = {};
 	struct dv_l1_meta_slot synth_snap_slot = {};
 	char *use_comp_buf = NULL;
@@ -8910,6 +9027,8 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 	}
 
 	check_format = hdr10_keep_synth ? FORMAT_HDR10 : src_format;
+	is_true_hdr10_src = (check_format == FORMAT_HDR10) &&
+		(!vf || (!is_hdr10plus_frame(vf) && !is_cuva_frame(vf) && !is_hlg_frame(vf)));
 	if (vf) {
 		update_src_format(check_format, vf);
 		last_current_format = check_format;
@@ -9026,7 +9145,7 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 				src_bdp = 10;
 			}
 		}
-	} else if (vf && toggle_mode != 2 && xbmc_dv_hdr10_l1_mode >= 1 &&
+	} else if (vf && !hdr10_keep_synth && xbmc_dv_hdr10_l1_mode >= 1 &&
 		   src_format == FORMAT_HDR10 &&
 		   (dst_format == FORMAT_DOVI || dst_format == FORMAT_SDR ||
 		    (dst_format == FORMAT_HDR10 && profile.req.enable &&
@@ -9093,10 +9212,15 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 		int synth_next_id = 0;
 		int synth_comp_size = 0;
 		int synth_md_size = 0;
+		struct dv_hdr10_l1_rpu_params synth_rp;
+		u8 synth_rbsp[AMDV_SYNTH_RPU_MAX_BYTES];
+		u16 synth_rbsp_len = 0;
 
+		memset(&synth_rp, 0, sizeof(synth_rp));
 		if (dv_hdr10_l1_parse_rpu(vf, &l1_stats, &hdr10_param,
 					  &synth_comp_size, &synth_md_size,
-					  &synth_next_id) == 0) {
+					  &synth_next_id, &synth_rp,
+					  synth_rbsp, &synth_rbsp_len) == 0) {
 			bool synth_gen_valid;
 
 			spin_lock_irqsave(&dv_l1_cache_lock, l1_flags);
@@ -9115,6 +9239,12 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 				dv_l1_meta_slots[slot].session = vf->hdr10_l1_session;
 				dv_l1_meta_slots[slot].frame_id = vf->hdr10_l1_frame_id;
 				dv_l1_meta_slots[slot].seq = l1_lookup_seq;
+				dv_l1_meta_slots[slot].rpu = synth_rp;
+				dv_l1_meta_slots[slot].rpu_rbsp_len = synth_rbsp_len;
+				if (synth_rbsp_len > 0 &&
+				    synth_rbsp_len <= AMDV_SYNTH_RPU_MAX_BYTES)
+					memcpy(dv_l1_meta_slots[slot].rpu_rbsp,
+					       synth_rbsp, synth_rbsp_len);
 				synth_expected = dv_l1_meta_slots[slot];
 				current_id = slot;
 				backup_comp_size = synth_comp_size;
@@ -9832,6 +9962,39 @@ submit_control_path:
 							     &synth_snap_slot);
 		if (pending_valid && hdr10_synth_dv && hdr10_synth_want)
 			dv_l1_tel.synth_frames++;
+		if (pending_valid && dst_format == FORMAT_DOVI &&
+		    (used_synth_md || is_true_hdr10_src)) {
+			u32 cur_l1_mode = READ_ONCE(xbmc_dv_hdr10_l1_mode);
+
+			memset(&dv_pending_out_meta, 0, sizeof(dv_pending_out_meta));
+			dv_pending_out_meta.valid = true;
+			dv_pending_out_meta.l1_mode = (u8)cur_l1_mode;
+			if (used_synth_md) {
+				dv_pending_out_meta.source_kind = AMDV_META_SRC_HDR10_SYNTH;
+				dv_pending_out_meta.synth_active = true;
+				dv_pending_out_meta.session_id = synth_snap_slot.session;
+				dv_pending_out_meta.frame_id = synth_snap_slot.frame_id;
+				dv_pending_out_meta.rpu = synth_snap_slot.rpu;
+				dv_pending_out_meta.rpu_rbsp_len = synth_snap_slot.rpu_rbsp_len;
+				if (synth_snap_slot.rpu_rbsp_len > 0 &&
+				    synth_snap_slot.rpu_rbsp_len <= AMDV_SYNTH_RPU_MAX_BYTES)
+					memcpy(dv_pending_out_meta.rpu_rbsp,
+					       synth_snap_slot.rpu_rbsp,
+					       synth_snap_slot.rpu_rbsp_len);
+			} else if (cur_l1_mode == 0) {
+				dv_pending_out_meta.source_kind = AMDV_META_SRC_HDR10_LEGACY_VS10;
+				dv_pending_out_meta.legacy_vs10 = true;
+				dv_pending_out_meta.session_id = vf ? vf->hdr10_l1_session : 0;
+				dv_pending_out_meta.frame_id = vf ? vf->hdr10_l1_frame_id : 0;
+			} else {
+				dv_pending_out_meta.source_kind = AMDV_META_SRC_HDR10_SYNTH;
+				dv_pending_out_meta.synth_fallback = true;
+				dv_pending_out_meta.session_id = vf ? vf->hdr10_l1_session : 0;
+				dv_pending_out_meta.frame_id = vf ? vf->hdr10_l1_frame_id : 0;
+			}
+		} else {
+			memset(&dv_pending_out_meta, 0, sizeof(dv_pending_out_meta));
+		}
 		spin_unlock_irqrestore(&dv_l1_cache_lock, l1_flags);
 
 		if (!pending_valid) {
@@ -9928,6 +10091,7 @@ submit_control_path:
 		spin_lock_irqsave(&dv_l1_cache_lock, l1_flags);
 		if (used_synth_md || dv_l1_pending_setting_id.is_synth)
 			dv_l1_pending_setting_aborted = true;
+		memset(&dv_pending_out_meta, 0, sizeof(dv_pending_out_meta));
 		spin_unlock_irqrestore(&dv_l1_cache_lock, l1_flags);
 
 		if (debug_dolby & 2) pr_dolby_dbg("video %d:%dx%d setting %d->%d(T:%d-%d): pri_mode=%d, no_el=%d, md=%d, frame:%d\n",
@@ -10270,6 +10434,7 @@ int dolby_vision_process(struct vframe_s *vf,
 	int policy_changed = 0;
 	int sink_changed = 0;
 	int format_changed = 0;
+	bool l1_mode_changed = false;
 	u8 core_mask = 0x7;
 
 	if (!is_meson_box() && !is_meson_txlx() && !is_meson_tm2())
@@ -10372,7 +10537,13 @@ int dolby_vision_process(struct vframe_s *vf,
 
 	video_status = is_video_turn_on(video_on, VD1_PATH);
 	if (video_status == -1) {
+		unsigned long l1_flags;
+
 		dv_std_ycc_invalidate_source();
+		spin_lock_irqsave(&dv_l1_cache_lock, l1_flags);
+		memset(&dv_pending_out_meta, 0, sizeof(dv_pending_out_meta));
+		memset(&dv_applied_out_meta, 0, sizeof(dv_applied_out_meta));
+		spin_unlock_irqrestore(&dv_l1_cache_lock, l1_flags);
 		video_turn_off = true;
 		if (debug_dolby & 2) pr_dolby_dbg("VD1 video off, video_status -1\n");
 	} else if (video_status == 1) {
@@ -10388,8 +10559,9 @@ int dolby_vision_process(struct vframe_s *vf,
 	graphic_status = is_graphic_changed();
 
 	/* monitor policy changes */
+	l1_mode_changed = xchg(&dv_l1_mode_reparse_pending, false);
 	policy_changed = is_policy_changed();
-	if (policy_changed || format_changed || (graphic_status & 2) || osd_update) {
+	if (policy_changed || l1_mode_changed || format_changed || (graphic_status & 2) || osd_update) {
 		dolby_vision_set_toggle_flag(1);
 		if (osd_update) osd_update = false;
 	}
@@ -10398,7 +10570,7 @@ int dolby_vision_process(struct vframe_s *vf,
 
 	sink_changed = (is_sink_cap_changed(vinfo, &current_hdr_cap, &current_sink_available) & 2) ? 1 : 0;
 
-	if (sink_changed || policy_changed || format_changed ||
+	if (sink_changed || policy_changed || l1_mode_changed || format_changed ||
 	    (video_status == 1 && !(dolby_vision_flags & FLAG_CERTIFICAION)) ||
 	    (graphic_status & 2) ||
 	    (dolby_vision_flags & FLAG_FORCE_HDMI_PKT))
@@ -10469,6 +10641,12 @@ int dolby_vision_process(struct vframe_s *vf,
 	}
 
 	if (dolby_vision_mode == DOLBY_VISION_OUTPUT_MODE_BYPASS) {
+		unsigned long l1_flags;
+
+		spin_lock_irqsave(&dv_l1_cache_lock, l1_flags);
+		memset(&dv_pending_out_meta, 0, sizeof(dv_pending_out_meta));
+		memset(&dv_applied_out_meta, 0, sizeof(dv_applied_out_meta));
+		spin_unlock_irqrestore(&dv_l1_cache_lock, l1_flags);
 		/* This branch can return without the normal all-core apply. Restore
 		 * the cached native colour basis before its existing SDR delay/stop
 		 * logic; an eventual hardware-off also invalidates the source. */
@@ -11181,12 +11359,130 @@ static int amdolby_vision_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
+static long amdolby_vision_do_ioctl(unsigned int cmd, void __user *argp)
+{
+	struct amdv_output_meta_snapshot snap;
+	struct dv_out_meta_state applied;
+	unsigned long output_flags;
+	bool active = false;
+
+	BUILD_BUG_ON(sizeof(struct amdv_output_meta_snapshot) != 264);
+
+	if (cmd != AMDV_IOC_GET_OUTPUT_META)
+		return -ENOTTY;
+	if (!argp)
+		return -EINVAL;
+
+	memset(&snap, 0, sizeof(snap));
+	memset(&applied, 0, sizeof(applied));
+	snap.version = AMDV_OUTPUT_META_VERSION;
+	snap.struct_size = sizeof(snap);
+
+	spin_lock_irqsave(&dv_output_lock, output_flags);
+	spin_lock(&dv_l1_cache_lock);
+	if (dolby_vision_enable &&
+	    dolby_vision_core1_on &&
+	    dovi_setting_video_flag &&
+	    dovi_setting.dst_format == FORMAT_DOVI &&
+	    dv_is_ipt_mode(dolby_vision_mode) &&
+	    dv_applied_out_meta.valid &&
+	    dv_applied_out_meta.output_generation == dv_core_output_generation &&
+	    dv_applied_out_meta.output_generation == dv_output_generation &&
+	    dv_applied_out_meta.output_mode == (u8)dolby_vision_mode) {
+		applied = dv_applied_out_meta;
+		active = true;
+	}
+	spin_unlock(&dv_l1_cache_lock);
+	spin_unlock_irqrestore(&dv_output_lock, output_flags);
+
+	if (active) {
+		snap.flags |= AMDV_OUT_META_F_DV_ACTIVE;
+		snap.output_generation = applied.output_generation;
+		snap.meta_seq = applied.meta_seq;
+		snap.session_id = applied.session_id;
+		snap.frame_id = applied.frame_id;
+		snap.source_kind = applied.source_kind;
+		snap.output_mode = applied.output_mode;
+		snap.l1_mode = applied.l1_mode;
+		snap.video_width = applied.video_width;
+		snap.video_height = applied.video_height;
+		if (applied.lldv)
+			snap.flags |= AMDV_OUT_META_F_LLDV;
+		if (applied.tunnel)
+			snap.flags |= AMDV_OUT_META_F_TUNNEL;
+		if (applied.synth_active) {
+			snap.flags |= AMDV_OUT_META_F_SYNTH_ACTIVE |
+				      AMDV_OUT_META_F_HAS_L1 |
+				      AMDV_OUT_META_F_HAS_L5 |
+				      AMDV_OUT_META_F_HAS_L6 |
+				      AMDV_OUT_META_F_HAS_SOURCE_PQ |
+				      AMDV_OUT_META_F_HAS_L9;
+			if (applied.rpu.scene_refresh)
+				snap.flags |= AMDV_OUT_META_F_SCENE_REFRESH;
+			snap.dv_profile = 8;
+			snap.dv_bl_compat_id = 1;
+			snap.cm_version = AMDV_CM_VERSION_40;
+			snap.l9_primaries = applied.rpu.l9_primaries;
+			snap.full_range = applied.rpu.full_range;
+			snap.l1_min_pq = applied.rpu.min_pq;
+			snap.l1_max_pq = applied.rpu.max_pq;
+			snap.l1_avg_pq = applied.rpu.avg_pq;
+			snap.source_min_pq = applied.rpu.source_min_pq;
+			snap.source_max_pq = applied.rpu.source_max_pq;
+			snap.l5_left_offset = applied.rpu.active_left;
+			snap.l5_right_offset = applied.rpu.active_right;
+			snap.l5_top_offset = applied.rpu.active_top;
+			snap.l5_bottom_offset = applied.rpu.active_bottom;
+			snap.l6_max_lum = applied.rpu.max_dml;
+			snap.l6_min_lum = applied.rpu.min_dml;
+			snap.l6_max_cll = applied.rpu.max_cll;
+			snap.l6_max_fall = applied.rpu.max_fall;
+			if (applied.rpu_rbsp_len > 0 &&
+			    applied.rpu_rbsp_len <= AMDV_SYNTH_RPU_MAX_BYTES) {
+				snap.flags |= AMDV_OUT_META_F_HAS_RPU_RBSP;
+				snap.rpu_rbsp_len = applied.rpu_rbsp_len;
+				memcpy(snap.rpu_rbsp, applied.rpu_rbsp,
+				       applied.rpu_rbsp_len);
+			}
+		} else if (applied.legacy_vs10) {
+			snap.flags |= AMDV_OUT_META_F_LEGACY_VS10;
+		} else if (applied.synth_fallback) {
+			snap.flags |= AMDV_OUT_META_F_SYNTH_FALLBACK;
+		}
+	}
+
+	if (copy_to_user(argp, &snap, sizeof(snap)))
+		return -EFAULT;
+
+	return 0;
+}
+
+static long amdolby_vision_ioctl(struct file *file, unsigned int cmd,
+				 unsigned long arg)
+{
+	(void)file;
+	return amdolby_vision_do_ioctl(cmd, (void __user *)arg);
+}
+
+#ifdef CONFIG_COMPAT
+static long amdolby_vision_compat_ioctl(struct file *file, unsigned int cmd,
+					unsigned long arg)
+{
+	(void)file;
+	return amdolby_vision_do_ioctl(cmd, compat_ptr(arg));
+}
+#endif
+
 static const struct file_operations amdolby_vision_fops = {
-	.owner   = THIS_MODULE,
-	.open    = amdolby_vision_open,
-	.read    = amdolby_vision_read,
-	.release = amdolby_vision_release,
-	.poll    = amdolby_vision_poll,
+	.owner          = THIS_MODULE,
+	.open           = amdolby_vision_open,
+	.read           = amdolby_vision_read,
+	.release        = amdolby_vision_release,
+	.poll           = amdolby_vision_poll,
+	.unlocked_ioctl = amdolby_vision_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl   = amdolby_vision_compat_ioctl,
+#endif
 };
 
 static ssize_t amdolby_vision_ko_info_show
