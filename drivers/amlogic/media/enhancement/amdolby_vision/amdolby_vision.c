@@ -1473,33 +1473,6 @@ static inline int dv_target_lum_col(int dst_format)
 	return (dst_format >= 0 && dst_format < 3) ? dst_format : FORMAT_SDR;
 }
 
-static const u16 nits_to_pq12_tbl[100] = {
-	2081, 2372, 2547, 2672, 2771, 2851, 2920, 2979, 3032, 3079,
-	3121, 3160, 3196, 3229, 3260, 3289, 3316, 3341, 3365, 3388,
-	3410, 3431, 3451, 3470, 3488, 3505, 3522, 3538, 3554, 3569,
-	3583, 3597, 3611, 3624, 3637, 3649, 3662, 3673, 3685, 3696,
-	3707, 3718, 3728, 3738, 3748, 3758, 3767, 3776, 3785, 3794,
-	3803, 3811, 3820, 3828, 3836, 3844, 3852, 3859, 3867, 3874,
-	3881, 3888, 3895, 3902, 3909, 3916, 3922, 3929, 3935, 3941,
-	3947, 3953, 3959, 3965, 3971, 3977, 3982, 3988, 3994, 3999,
-	4004, 4010, 4015, 4020, 4025, 4030, 4035, 4040, 4045, 4050,
-	4055, 4059, 4064, 4068, 4073, 4077, 4082, 4086, 4091, 4095,
-};
-
-static u16 sdr_src_nits_to_pq12(u32 nits)
-{
-	u32 idx;
-
-	if (nits < 100)
-		nits = 100;
-	if (nits > 10000)
-		nits = 10000;
-	idx = (nits - 100 + 50) / 100;
-	if (idx > 99)
-		idx = 99;
-	return nits_to_pq12_tbl[idx];
-}
-
 static u32 sdr_src_boost_nits(u32 max_cll)
 {
 	u32 cll = (max_cll >= 100 && max_cll <= 10000) ? max_cll : 0;
@@ -4855,6 +4828,32 @@ static inline size_t reverse_dv_meta(
 }
 
 #define ETSI_META_OFFSET 71
+
+static u16 dv_rpu_level6_max_cll(const u8 *md, size_t size)
+{
+	const u8 *block;
+	u8 count;
+
+	if (size < ETSI_META_OFFSET || size > MD_BUF_SIZE)
+		return 0;
+
+	block = md + ETSI_META_OFFSET;
+	size -= ETSI_META_OFFSET;
+	for (count = md[ETSI_META_OFFSET - 1]; count && size >= 5; count--) {
+		size_t payload_size = get_unaligned_be32(block);
+
+		if (payload_size > size - 5)
+			break;
+		/* Level 6 stores max mastering, min mastering, MaxCLL and MaxFALL. */
+		if (block[4] == 6 && payload_size == 8)
+			return get_unaligned_be16(block + 9);
+
+		block += payload_size + 5;
+		size -= payload_size + 5;
+	}
+
+	return 0;
+}
 
 #define LEVEL_5_LENGTH 13
 #define LEVEL_5_DATA         \
@@ -10652,11 +10651,27 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 	if (xbmc_dv_sdr_src_max_nits && (!amdv_multi_dv_mode || custom_sdr_dovi5) && (xbmc_dv_vp == 0) &&
 	    ((src_format == FORMAT_DOVI) || (src_format == FORMAT_DOVI_LL)) &&
 	    (dst_format == FORMAT_SDR) && (total_md_size > 67)) {
-		u32 boost_nits = sdr_src_boost_nits(xbmc_dv_md_level_6_max_cll ?
-			xbmc_dv_md_level_6_max_cll : xbmc_dv_hdr10_max_cll);
+		u32 max_cll = READ_ONCE(xbmc_dv_md_level_6_max_cll);
+		u32 boost_nits;
+
+		if (!hdr10_synth_dv && !hdr10_keep_synth &&
+		    !dyn_meta.synth_active) {
+			u16 rpu_cll = dv_rpu_level6_max_cll(md_buf[current_id],
+							  total_md_size);
+
+			/* Input metadata can arrive before Kodi switches output mode. */
+			if (rpu_cll)
+				max_cll = rpu_cll;
+			else if (!max_cll && vf &&
+				 vf->prop.master_display_colour.content_light_level.present_flag)
+				max_cll = vf->prop.master_display_colour.content_light_level.max_content;
+		}
+		if (!max_cll)
+			max_cll = READ_ONCE(xbmc_dv_hdr10_max_cll);
+		boost_nits = sdr_src_boost_nits(max_cll);
 
 		if (boost_nits) {
-			u16 cap_pq = sdr_src_nits_to_pq12(boost_nits);
+			u16 cap_pq = dv_hdr10_max_lum_to_pq12(boost_nits);
 			u16 src_max_pq = (md_buf[current_id][66] << 8) |
 					 md_buf[current_id][67];
 
