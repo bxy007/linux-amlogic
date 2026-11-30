@@ -90,6 +90,12 @@ enum amdv_hdr_target {
 /* Require acknowledgement of the transport plan before changing routes. */
 #define AMDV_POLICY_F_PREPARE_WIRE    (1U << 7)
 #define AMDV_POLICY_F_UPDATE_SOURCE  (1U << 8)
+#define AMDV_POLICY_F_UPDATE_VP_AUTO (1U << 9)
+
+/* VP paths eligible for the current source and display profiles. */
+#define AMDV_VP_AUTO_LLDV       (1U << 0)
+#define AMDV_VP_AUTO_HDR10_VP1  (1U << 1)
+#define AMDV_VP_AUTO_HDR10_VP2  (1U << 2)
 
 /* struct amdv_hdr_policy_config.rx_caps */
 #define AMDV_RX_CAP_DV_STD    (1U << 0)
@@ -120,7 +126,7 @@ struct amdv_hdr_policy_config {
 	__u8  rx_caps;
 	__u8  hdr10_dynamic_l1;
 	__u8  source_formats;
-	__u8  reserved;
+	__u8  vp_auto;
 };
 
 enum amdv_fallback_reason {
@@ -131,6 +137,7 @@ enum amdv_fallback_reason {
 	AMDV_FB_METADATA_PARSE_ERR     = 4,
 	AMDV_FB_ORIGINAL_UNAVAILABLE   = 5,
 	AMDV_FB_OUTPUT_UNAVAILABLE     = 6,
+	AMDV_FB_VP_AUTO_UNAVAILABLE    = 7,
 };
 
 /* struct amdv_hdr_state_snapshot.available_actions_mask */
@@ -141,6 +148,7 @@ enum amdv_fallback_reason {
 
 /* struct amdv_hdr_state_snapshot.policy_caps */
 #define AMDV_HDR_POLICY_CAP_DISCARD_METADATA (1U << 0)
+#define AMDV_HDR_POLICY_CAP_VP_AUTO          (1U << 1)
 
 struct amdv_hdr_state_snapshot {
 	__u32 version;
@@ -176,6 +184,9 @@ struct amdv_hdr_state_snapshot {
 #define AMDV_HDR_WIRE_F_REJECT    (1U << 3)
 /* Kodi completed a modeset. Re-emit native packets for the held frame. */
 #define AMDV_HDR_WIRE_F_REPLAY    (1U << 4)
+/* Request mode describes HDMI signaling. VP1/2 use IPT internally. */
+#define AMDV_HDR_WIRE_VP_SHIFT    5
+#define AMDV_HDR_WIRE_VP_MASK     (3U << AMDV_HDR_WIRE_VP_SHIFT)
 
 struct amdv_hdr_wire_request {
 	__u32 version;
