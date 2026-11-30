@@ -9399,7 +9399,7 @@ static u32 last_total_md_size;
 static u32 last_total_comp_size;
 static u32 stb_vd1_display_size;
 
-static void dv_l1_invalidate_meta_for_session_locked(u32 sid)
+static void dv_l1_invalidate_pending_meta_for_session_locked(u32 sid)
 {
 	int i;
 	bool cleared_active = false;
@@ -9428,6 +9428,11 @@ static void dv_l1_invalidate_meta_for_session_locked(u32 sid)
 	if (sid == 0 || dv_pending_out_meta.session_id == sid ||
 	    dv_pending_out_meta.session_id == 0)
 		memset(&dv_pending_out_meta, 0, sizeof(dv_pending_out_meta));
+}
+
+static void dv_l1_invalidate_meta_for_session_locked(u32 sid)
+{
+	dv_l1_invalidate_pending_meta_for_session_locked(sid);
 	if (sid == 0 || dv_applied_out_meta.session_id == sid ||
 	    dv_applied_out_meta.session_id == 0)
 		memset(&dv_applied_out_meta, 0, sizeof(dv_applied_out_meta));
@@ -10341,7 +10346,13 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 
 		spin_lock_irqsave(&dv_l1_cache_lock, l1_flags);
 		dv_l1_clear_last_synth_locked();
-		if (!dolby_vision_core1_on || src_format != FORMAT_DOVI)
+		/*
+		 * Dynamic input still has its base format before RPU synthesis.
+		 * Keep the last committed snapshot until the next output commit.
+		 */
+		if (dolby_vision_core1_on && dynamic_input && dst_format == FORMAT_DOVI)
+			dv_l1_invalidate_pending_meta_for_session_locked(0);
+		else if (!dolby_vision_core1_on || src_format != FORMAT_DOVI)
 			dv_l1_invalidate_meta_for_session_locked(0);
 		spin_unlock_irqrestore(&dv_l1_cache_lock, l1_flags);
 	}
