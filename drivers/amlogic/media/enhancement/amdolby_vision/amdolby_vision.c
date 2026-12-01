@@ -2554,7 +2554,9 @@ static bool dv_hdr_resolve(struct vframe_s *vf, struct dv_hdr_route *r)
 	if (r->prepare_wire && r->family == AMDV_DYN_FMT_DOVI) {
 		if (r->mode == AMDV_TARGET_IPT && (p.vp_auto & AMDV_VP_AUTO_LLDV))
 			r->vp_auto = 3;
+		/* An explicit HDR10 action uses the HDR10 engine mode. */
 		else if (r->mode == AMDV_TARGET_HDR10 &&
+			 r->override != AMDV_VS10_OVERRIDE_HDR10 &&
 			 (p.vp_auto & (AMDV_VP_AUTO_HDR10_VP1 | AMDV_VP_AUTO_HDR10_VP2)))
 			r->vp_auto = (p.vp_auto & AMDV_VP_AUTO_HDR10_VP2) ? 2 : 1;
 		if (r->vp_auto && (denied_vp_modes & BIT(r->vp_auto))) {
