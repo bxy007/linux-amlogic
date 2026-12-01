@@ -32,6 +32,16 @@ typedef int64_t s64;
 #define DV_HDR10_L1_MIN_HIST_BINS  1024
 #define DV_HDR10_L1_SIG_BINS       64
 #define DV_HDR10_L1_DEFAULT_PCT    99980
+#define DV_HDR10_L1_PEAK_TILE      16U
+#define DV_HDR10_L1_PEAK_TILES_MAX (128U * 68U) /* 2048x1088 */
+#define DV_HDR10_L1_HALF_PEAK_POP  8U
+#define DV_HDR10_L1_HALF_PEAK_LIFT 256U /* PQ12 */
+#define DV_HDR10_L1_HALF_PEAK_MIN  2081U /* Approximately 100 nit */
+#define DV_HDR10_L1_PEAK_PAIR_GAP   192U /* PQ12 */
+#define DV_HDR10_L1_PEAK_PAIR_LIFT  128U /* PQ12 */
+#define DV_HDR10_L1_PEAK_PAIR_Y_GAP 6U   /* 8-bit luma */
+#define DV_HDR10_L1_SCENE_BLEND_LOW  41U  /* 1% PQ */
+#define DV_HDR10_L1_SCENE_BLEND_HIGH 123U /* 3% PQ */
 #define DV_HDR10_L1_RPU_MAX_BYTES  256
 #define DV_HDR10_L9_BT2020         2
 #define DV_HDR10_L9_CUSTOM         255
@@ -42,7 +52,7 @@ typedef void (*dv_hdr10_l1_scan_fn)(
 	u32 x0, u32 x1, u32 y0, u32 y1, u32 row_step,
 	bool full_range, bool uv_is_nv12, s32 y_bias_q10,
 	u32 *hist_max, u32 *hist_min,
-	u64 *sum_max_pq_out, u16 *abs_max_out, u16 *abs_min_out);
+	u64 *sum_max_pq_out, u16 *abs_max_out, u16 *abs_min_out, u16 *peak_tiles);
 
 struct dv_hdr10_l1_frame_stats {
 	u16 min_pq;
@@ -90,6 +100,7 @@ struct dv_hdr10_l1_smoother {
 	u16 avg_pq;
 	u16 max_pq;
 	u16 prev_avg_pq;
+	u16 prev_max_pq;
 	u16 prev_cdf[DV_HDR10_L1_SIG_BINS];
 	u32 scene_cuts;
 };
@@ -602,23 +613,31 @@ static inline void dv_hdr10_l1_update_crop(struct dv_hdr10_l1_crop_state *st,
 	}
 }
 
-/* Minimum MaxRGB within a 2x2 block sharing one chroma sample. */
-static inline u16 dv_l1_block_peak_floor(const u8 *y0, const u8 *y1,
-					 const u8 *uv, u32 col,
-					 bool uv_is_nv12, const s32 *y_lut,
-					 s32 c_vr, s32 c_ug, s32 c_vg, s32 c_ub)
+static inline s32 dv_l1_maxrgb_chroma(const u8 *uv, u32 col, bool uv_is_nv12,
+				     s32 c_vr, s32 c_ug, s32 c_vg, s32 c_ub)
 {
 	const s32 du = (s32)uv[col ^ !uv_is_nv12] - 128;
 	const s32 dv = (s32)uv[col ^ uv_is_nv12] - 128;
 	s32 chroma = dv * c_vr;
 	s32 green = du * c_ug + dv * c_vg;
 	s32 blue = du * c_ub;
-	u8 y_min = y0[col];
 
 	if (green > chroma)
 		chroma = green;
 	if (blue > chroma)
 		chroma = blue;
+	return chroma;
+}
+
+/* Minimum MaxRGB within a 2x2 block sharing one chroma sample. */
+static inline u16 dv_l1_block_peak_floor(const u8 *y0, const u8 *y1,
+					 const u8 *uv, u32 col,
+					 bool uv_is_nv12, const s32 *y_lut,
+					 s32 c_vr, s32 c_ug, s32 c_vg, s32 c_ub)
+{
+	s32 chroma = dv_l1_maxrgb_chroma(uv, col, uv_is_nv12, c_vr, c_ug, c_vg, c_ub);
+	u8 y_min = y0[col];
+
 	if (y0[col ^ 1] < y_min)
 		y_min = y0[col ^ 1];
 	if (y1[col] < y_min)
@@ -639,7 +658,8 @@ static inline u16 dv_l1_supported_peak(const u8 *y, const u8 *uv,
 				       bool uv_is_nv12, bool swap64,
 				       const s32 *y_lut, s32 c_vr, s32 c_ug,
 				       s32 c_vg, s32 c_ub,
-				       u16 percentile, u16 absolute)
+				       u16 percentile, u16 absolute,
+				       const u16 *peak_tiles, u32 tile_columns)
 {
 	const u32 swap_mask = swap64 ? 7 : 0;
 	const u16 cutoff = percentile + 64;
@@ -649,10 +669,21 @@ static inline u16 dv_l1_supported_peak(const u8 *y, const u8 *uv,
 	for (row = y0; row + 4 <= y1; row += 4) {
 		const u8 *y_top = y + (size_t)row * y_stride;
 		const u8 *uv_top = uv + (size_t)(row >> 1) * uv_stride;
+		const u16 *tile_row = peak_tiles ? peak_tiles +
+			((row - y0) / DV_HDR10_L1_PEAK_TILE) * tile_columns : NULL;
 
 		for (col = x0; col + 4 <= x1; col += 4) {
 			u16 peak = absolute;
 			u32 block;
+
+			if (tile_row) {
+				u32 tile = (col - x0) / DV_HDR10_L1_PEAK_TILE;
+
+				if (tile_row[tile] < cutoff || tile_row[tile] <= best) {
+					col = x0 + (tile + 1) * DV_HDR10_L1_PEAK_TILE - 4;
+					continue;
+				}
+			}
 
 			for (block = 0; block < 4 && peak >= cutoff && peak > best; block++) {
 				u32 block_row = block >> 1;
@@ -675,6 +706,280 @@ static inline u16 dv_l1_supported_peak(const u8 *y, const u8 *uv,
 	return best;
 }
 
+struct dv_l1_peak_view {
+	const u8 *y, *uv;
+	const s32 *y_lut;
+	const u16 *peak_tiles;
+	u32 tile_columns;
+	u32 y_stride, uv_stride;
+	u32 x0, x1, y0, y1;
+	u32 swap_mask;
+	bool uv_is_nv12;
+	s32 c_vr, c_ug, c_vg, c_ub;
+};
+
+static inline u16 dv_l1_third_highest(u16 a, u16 b, u16 c, u16 d)
+{
+	u16 low_a = a < b ? a : b;
+	u16 low_b = c < d ? c : d;
+	u16 high_a = a > b ? a : b;
+	u16 high_b = c > d ? c : d;
+	u16 upper_low = low_a > low_b ? low_a : low_b;
+	u16 lower_high = high_a < high_b ? high_a : high_b;
+
+	return upper_low < lower_high ? upper_low : lower_high;
+}
+
+static inline u16 dv_l1_peak_at(const struct dv_l1_peak_view *view, u32 x, u32 y)
+{
+	const u8 *uv = view->uv + (size_t)(y >> 1) * view->uv_stride;
+	u8 luma = view->y[(size_t)y * view->y_stride + (x ^ view->swap_mask)];
+	s32 chroma = dv_l1_maxrgb_chroma(uv, (x & ~1U) ^ view->swap_mask,
+			view->uv_is_nv12, view->c_vr, view->c_ug, view->c_vg, view->c_ub);
+
+	return dv_l1_clamp_u16((view->y_lut[luma] + chroma) >> 10, 0, 4095);
+}
+
+static inline u16 dv_l1_bright_tail(const u32 *hist, u16 absolute)
+{
+	u32 count = 0;
+	s32 bin;
+
+	for (bin = absolute >> 2; bin >= 0; bin--) {
+		count += hist[bin];
+		if (count >= DV_HDR10_L1_HALF_PEAK_POP)
+			return (bin << 2) + 2;
+	}
+	return 0;
+}
+
+/*
+ * After a twofold downscale, a source 4x4 highlight can cover only 2x2.
+ * At odd x and y the four samples have independent chroma. Every sample
+ * must support the peak, including the top-left sample used to prune tiles.
+ */
+static inline u16 dv_l1_half_size_peak(const struct dv_l1_peak_view *view,
+				       u16 cutoff, u16 best, u16 limit)
+{
+	u32 row, col;
+
+	for (row = view->y0 + 1; row + 1 < view->y1; row += 2) {
+		const u16 *tiles = view->peak_tiles +
+			((row - view->y0) / DV_HDR10_L1_PEAK_TILE) *
+			view->tile_columns;
+
+		for (col = view->x0 + 1; col + 1 < view->x1; col += 2) {
+			u32 tile = (col - view->x0) / DV_HDR10_L1_PEAK_TILE;
+			u16 peak, sample;
+
+			if (tiles[tile] < cutoff || tiles[tile] <= best) {
+				col = view->x0 + (tile + 1) * DV_HDR10_L1_PEAK_TILE - 1;
+				continue;
+			}
+			peak = dv_l1_peak_at(view, col, row);
+			if (peak < cutoff || peak <= best)
+				continue;
+			sample = dv_l1_peak_at(view, col + 1, row);
+			if (sample < peak)
+				peak = sample;
+			if (peak < cutoff || peak <= best)
+				continue;
+			sample = dv_l1_peak_at(view, col, row + 1);
+			if (sample < peak)
+				peak = sample;
+			if (peak < cutoff || peak <= best)
+				continue;
+			sample = dv_l1_peak_at(view, col + 1, row + 1);
+			if (sample < peak)
+				peak = sample;
+			if (peak < cutoff || peak <= best)
+				continue;
+			if (peak >= limit)
+				return limit;
+			best = peak;
+		}
+	}
+	return best;
+}
+
+/* An aligned window shares one UV sample. Require independent luma contrast. */
+static inline bool dv_l1_small_peak_luma(const struct dv_l1_peak_view *view,
+					 u32 x, u32 y)
+{
+	const u32 stride = view->y_stride;
+	const u32 mask = view->swap_mask;
+	const u8 *row = view->y + (size_t)y * stride;
+	const u8 *next = row + stride;
+	u16 code = dv_l1_third_highest(row[x ^ mask], row[(x + 1) ^ mask],
+				       next[x ^ mask], next[(x + 1) ^ mask]);
+	u32 lower = 0, count = 0;
+
+	if (y >= view->y0 + 2) {
+		const u8 *above = row - (size_t)2 * stride;
+
+		lower += above[x ^ mask] + 2 <= code;
+		lower += above[(x + 1) ^ mask] + 2 <= code;
+		count += 2;
+	}
+	if (y + 3 < view->y1) {
+		const u8 *below = next + (size_t)2 * stride;
+
+		lower += below[x ^ mask] + 2 <= code;
+		lower += below[(x + 1) ^ mask] + 2 <= code;
+		count += 2;
+	}
+	if (x >= view->x0 + 2) {
+		u32 left = (x - 2) ^ mask;
+
+		lower += row[left] + 2 <= code;
+		lower += next[left] + 2 <= code;
+		count += 2;
+	}
+	if (x + 3 < view->x1) {
+		u32 right = (x + 3) ^ mask;
+
+		lower += row[right] + 2 <= code;
+		lower += next[right] + 2 <= code;
+		count += 2;
+	}
+	return lower * 2 > count;
+}
+
+static inline u16 dv_l1_peak_pair(u16 a, u16 b, u8 ya, u8 yb, u8 yc, u8 yd)
+{
+	u8 luma = ya < yb ? ya : yb;
+	u8 shoulder = yc > yd ? yc : yd;
+
+	if (luma < shoulder + DV_HDR10_L1_PEAK_PAIR_Y_GAP)
+		return 0;
+	return a < b ? a : b;
+}
+
+/* A confirmed window can contain a narrower luma crest across UV cells. */
+static inline u16 dv_l1_refine_small_peak(const struct dv_l1_peak_view *view,
+					 u32 x, u32 y, const u16 pq[4], u16 floor)
+{
+	const u8 *row = view->y + (size_t)y * view->y_stride;
+	const u8 *next = row + view->y_stride;
+	u32 c0 = x ^ view->swap_mask;
+	u32 c1 = (x + 1) ^ view->swap_mask;
+	u8 a = row[c0], b = row[c1], c = next[c0], d = next[c1];
+	u16 top = pq[0] > pq[1] ? pq[0] : pq[1];
+	u16 bottom = pq[2] > pq[3] ? pq[2] : pq[3];
+	u16 brightest = top > bottom ? top : bottom;
+	u16 pair = 0;
+	u16 lift;
+
+	/* Only adjacent pairs across a chroma boundary independently support a peak. */
+	if (x & 1U) {
+		u16 upper = dv_l1_peak_pair(pq[0], pq[1], a, b, c, d);
+		u16 lower = dv_l1_peak_pair(pq[2], pq[3], c, d, a, b);
+
+		pair = upper > lower ? upper : lower;
+	}
+	if (y & 1U) {
+		u16 left = dv_l1_peak_pair(pq[0], pq[2], a, c, b, d);
+		u16 right = dv_l1_peak_pair(pq[1], pq[3], b, d, a, c);
+		u16 vertical = left > right ? left : right;
+
+		if (vertical > pair)
+			pair = vertical;
+	}
+	if (pair <= floor || (u32)(brightest - pair) > DV_HDR10_L1_PEAK_PAIR_GAP)
+		return floor;
+
+	/* Move halfway to the weaker member of the pair, with a bounded lift. */
+	lift = (pair - floor) / 2;
+	if (lift > DV_HDR10_L1_PEAK_PAIR_LIFT)
+		lift = DV_HDR10_L1_PEAK_PAIR_LIFT;
+	return floor + lift;
+}
+
+/* Revisit only windows touching a block with a sample above the peak cutoff. */
+static inline u16 dv_l1_small_peak(const struct dv_l1_peak_view *view,
+				   u16 cutoff, u16 best, u16 absolute)
+{
+	u32 row, col;
+
+	for (row = view->y0; row < view->y1; row += 2) {
+		const u8 *top = view->y + (size_t)row * view->y_stride;
+		const u8 *bottom = top + view->y_stride;
+		const u8 *uv = view->uv + (size_t)(row >> 1) * view->uv_stride;
+		const u16 *tile_row = view->peak_tiles ? view->peak_tiles +
+			((row - view->y0) / DV_HDR10_L1_PEAK_TILE) * view->tile_columns : NULL;
+
+		for (col = view->x0; col < view->x1; col += 2) {
+			u32 at = col ^ view->swap_mask;
+			u8 y_max;
+			s32 chroma, ceiling;
+			u32 x, y;
+
+			if (tile_row) {
+				u32 tile = (col - view->x0) / DV_HDR10_L1_PEAK_TILE;
+
+				if (tile_row[tile] < cutoff || tile_row[tile] <= best) {
+					col = view->x0 + (tile + 1) * DV_HDR10_L1_PEAK_TILE - 2;
+					continue;
+				}
+			}
+			y_max = top[at] > top[at ^ 1] ? top[at] : top[at ^ 1];
+			if (bottom[at] > y_max)
+				y_max = bottom[at];
+			if (bottom[at ^ 1] > y_max)
+				y_max = bottom[at ^ 1];
+			chroma = dv_l1_maxrgb_chroma(uv, at, view->uv_is_nv12,
+					view->c_vr, view->c_ug, view->c_vg, view->c_ub);
+			ceiling = (view->y_lut[y_max] + chroma) >> 10;
+			if (ceiling < cutoff || ceiling <= best)
+				continue;
+
+			for (y = row - (row > view->y0); y <= row + 1 && y + 1 < view->y1; y++) {
+				for (x = col - (col > view->x0); x <= col + 1 && x + 1 < view->x1; x++) {
+					const u16 pq[4] = { dv_l1_peak_at(view, x, y),
+						dv_l1_peak_at(view, x + 1, y), dv_l1_peak_at(view, x, y + 1),
+						dv_l1_peak_at(view, x + 1, y + 1) };
+					u16 peak = dv_l1_third_highest(pq[0], pq[1], pq[2], pq[3]);
+
+					if (peak < cutoff || peak + DV_HDR10_L1_PEAK_PAIR_LIFT <= best)
+						continue;
+					/* Three bright samples in an unaligned window span two UV cells. */
+					if ((x | y) & 1U)
+						peak = dv_l1_refine_small_peak(view, x, y, pq, peak);
+					else if (peak <= best || !dv_l1_small_peak_luma(view, x, y))
+						continue;
+					if (peak > best)
+						best = peak;
+					if (best == absolute)
+						return best;
+				}
+			}
+		}
+	}
+	return best;
+}
+
+/* A dimming scene can outgrow the filter without a hard scene cut.
+ * Blend toward the current frame with a cubic smoothstep in Q8.
+ */
+static inline u32 dv_l1_scene_blend_weight(u16 raw, u16 filtered)
+{
+	u32 diff, t;
+
+	if (filtered <= raw + DV_HDR10_L1_SCENE_BLEND_LOW)
+		return 0;
+	diff = filtered - raw;
+	if (diff >= DV_HDR10_L1_SCENE_BLEND_HIGH)
+		return 256;
+	t = (diff - DV_HDR10_L1_SCENE_BLEND_LOW) * 256 /
+		(DV_HDR10_L1_SCENE_BLEND_HIGH - DV_HDR10_L1_SCENE_BLEND_LOW);
+	return (t * t * (768 - 2 * t) + 32768) >> 16;
+}
+
+static inline u16 dv_l1_blend_pq(u16 filtered, u16 raw, u32 weight)
+{
+	return (filtered * (256 - weight) + raw * weight + 128) >> 8;
+}
+
 /*
  * Full-precision BT.2020 YCbCr (NV21/NV12) -> MinRGB / MaxRGB PQ12 analyzer.
  * Normally scans every active pixel. Under backlog, sample one row pair
@@ -682,6 +987,8 @@ static inline u16 dv_l1_supported_peak(const u8 *y, const u8 *uv,
  *
  * hist_max must point to u32[DV_HDR10_L1_HIST_BINS] (4 KB),
  * hist_min must point to u32[DV_HDR10_L1_MIN_HIST_BINS] (4 KB).
+ * Optional peak_tiles scratch holds DV_HDR10_L1_PEAK_TILES_MAX values.
+ * The accelerated scan records one MaxRGB maximum per active 16x16 tile.
  *
  * max_pct_100k: percentile in 1/100000 units (e.g. 99980 = 99.98%, 100000 = abs max).
  * y_bias_q10:   optional 8-to-10-bit dequantization bias in Q10 PQ12 units (0 or ~7180).
@@ -695,6 +1002,7 @@ static inline bool dv_hdr10_l1_analyze_nv21_ex(
 	u32 max_pct_100k, s32 y_bias_q10,
 	bool enable_smooth, bool backlogged,
 	dv_hdr10_l1_scan_fn scan_accel,
+	u16 *peak_tiles,
 	u32 *hist_max, u32 *hist_min,
 	struct dv_hdr10_l1_crop_state *crop_st,
 	struct dv_hdr10_l1_smoother *smooth_st,
@@ -719,6 +1027,8 @@ static inline bool dv_hdr10_l1_analyze_nv21_ex(
 	u32 hist_diff = 0;
 	bool scene_cut = false;
 	bool used_neon = false;
+	bool small_peaks, half_size_peaks;
+	u32 tile_columns, tile_rows;
 	u32 i;
 
 	if (!y_plane || !uv_plane || !hist_max || !hist_min || !out ||
@@ -774,6 +1084,16 @@ static inline bool dv_hdr10_l1_analyze_nv21_ex(
 		y0 = 0;
 		y1 = dw_h & ~1U;
 	}
+	small_peaks = dw_w <= src_w / 4 && dw_h <= src_h / 4;
+	half_size_peaks = !small_peaks && dw_w <= src_w / 2 && dw_h <= src_h / 2;
+	tile_columns = (x1 - x0 + DV_HDR10_L1_PEAK_TILE - 1) / DV_HDR10_L1_PEAK_TILE;
+	tile_rows = (y1 - y0 + DV_HDR10_L1_PEAK_TILE - 1) / DV_HDR10_L1_PEAK_TILE;
+	if ((!small_peaks && !half_size_peaks) || !scan_accel || swap64 || backlogged ||
+	    max_pct_100k != DV_HDR10_L1_DEFAULT_PCT ||
+	    tile_columns * tile_rows > DV_HDR10_L1_PEAK_TILES_MAX)
+		peak_tiles = NULL;
+	if (peak_tiles)
+		memset(peak_tiles, 0, tile_columns * tile_rows * sizeof(*peak_tiles));
 
 	memset(hist_max, 0, DV_HDR10_L1_HIST_BINS * sizeof(u32));
 	memset(hist_min, 0, DV_HDR10_L1_MIN_HIST_BINS * sizeof(u32));
@@ -786,7 +1106,7 @@ static inline bool dv_hdr10_l1_analyze_nv21_ex(
 			   x0, x1, y0, y1, row_step,
 			   full_range, uv_is_nv12, y_bias_q10,
 			   hist_max, hist_min,
-			   &sum_max_pq, &abs_max_pq, &abs_min_pq);
+			   &sum_max_pq, &abs_max_pq, &abs_min_pq, peak_tiles);
 		used_neon = true;
 	} else {
 		/*
@@ -996,10 +1316,41 @@ static inline bool dv_hdr10_l1_analyze_nv21_ex(
 	}
 
 	if (!backlogged && max_pct_100k == DV_HDR10_L1_DEFAULT_PCT &&
-	    abs_max_pq >= raw_max_pq + 64)
+	    abs_max_pq >= raw_max_pq + 64) {
+		u16 cutoff = raw_max_pq + 64;
+
 		raw_max_pq = dv_l1_supported_peak(y_plane, uv_plane, y_stride, uv_stride,
 			x0, x1, y0, y1, uv_is_nv12, swap64, y_lut,
-			c_vr, c_ug, c_vg, c_ub, raw_max_pq, abs_max_pq);
+			c_vr, c_ug, c_vg, c_ub, raw_max_pq, abs_max_pq, peak_tiles, tile_columns);
+		/* A fourfold downscale can shrink a real highlight below 4x4. */
+		if ((small_peaks || (half_size_peaks && peak_tiles)) &&
+		    raw_max_pq < abs_max_pq) {
+			const struct dv_l1_peak_view view = {
+				.y = y_plane, .uv = uv_plane, .y_lut = y_lut,
+				.peak_tiles = peak_tiles, .tile_columns = tile_columns,
+				.y_stride = y_stride, .uv_stride = uv_stride,
+				.x0 = x0, .x1 = x1, .y0 = y0, .y1 = y1,
+				.swap_mask = swap64 ? 7U : 0U, .uv_is_nv12 = uv_is_nv12,
+				.c_vr = c_vr, .c_ug = c_ug, .c_vg = c_vg, .c_ub = c_ub,
+			};
+
+			if (small_peaks) {
+				raw_max_pq = dv_l1_small_peak(&view, cutoff,
+					raw_max_pq, abs_max_pq);
+			} else {
+				u16 limit = dv_l1_bright_tail(hist_max, abs_max_pq);
+				u16 max_lift = raw_max_pq + DV_HDR10_L1_HALF_PEAK_LIFT;
+
+				if (cutoff < DV_HDR10_L1_HALF_PEAK_MIN)
+					cutoff = DV_HDR10_L1_HALF_PEAK_MIN;
+				if (limit > max_lift)
+					limit = max_lift;
+				if (limit > raw_max_pq && limit >= cutoff)
+					raw_max_pq = dv_l1_half_size_peak(&view,
+						cutoff, raw_max_pq, limit);
+			}
+		}
+	}
 
 	/* Extract min_pq at 0.01% across full [0..4095] 4-code bins (or exact min when >= 100000) */
 	if (max_pct_100k >= 100000) {
@@ -1032,6 +1383,7 @@ static inline bool dv_hdr10_l1_analyze_nv21_ex(
 	if (smooth_st) {
 		u64 n = 0;
 		s32 d_avg = (s32)raw_avg_pq - (s32)smooth_st->prev_avg_pq;
+		u16 prev_max = smooth_st->prev_max_pq;
 
 		/* CDF distance accounts for how far the brightness distribution moves. */
 		for (i = 0; i < DV_HDR10_L1_SIG_BINS; i++) {
@@ -1052,6 +1404,8 @@ static inline bool dv_hdr10_l1_analyze_nv21_ex(
 		if (!smooth_st->initialized)
 			hist_diff = 0;
 		smooth_st->prev_avg_pq = raw_avg_pq;
+		/* Quarter-scale and reduced scans can lose a narrow highlight. */
+		smooth_st->prev_max_pq = half_size_peaks && !backlogged ? raw_max_pq : 4095;
 
 		if (!enable_smooth || scene_cut) {
 			smooth_st->min_pq = raw_min_pq;
@@ -1065,6 +1419,7 @@ static inline bool dv_hdr10_l1_analyze_nv21_ex(
 			s32 d_max = (s32)raw_max_pq - (s32)smooth_st->max_pq;
 			s32 d_avg = (s32)raw_avg_pq - (s32)smooth_st->avg_pq;
 			s32 d_min = (s32)raw_min_pq - (s32)smooth_st->min_pq;
+			u32 blend;
 
 			if (d_max >= 0)
 				smooth_st->max_pq = dv_l1_clamp_u16(
@@ -1077,6 +1432,20 @@ static inline bool dv_hdr10_l1_analyze_nv21_ex(
 				(s32)smooth_st->avg_pq + (d_avg / 4), 0, 4095);
 			smooth_st->min_pq = dv_l1_clamp_u16(
 				(s32)smooth_st->min_pq + (d_min / 4), 0, 4095);
+			/* Release a falling peak faster when the whole picture gets darker. */
+			blend = d_max < 0 ? dv_l1_scene_blend_weight(raw_avg_pq, smooth_st->avg_pq) : 0;
+			if (blend) {
+				smooth_st->avg_pq = dv_l1_blend_pq(smooth_st->avg_pq, raw_avg_pq, blend);
+				smooth_st->max_pq = dv_l1_blend_pq(smooth_st->max_pq, raw_max_pq, blend);
+			}
+			if (d_max < 0 && half_size_peaks && !backlogged) {
+				/* Release stale highlights when both full scans agree. */
+				u16 confirmed = raw_max_pq > prev_max ? raw_max_pq : prev_max;
+
+				blend = dv_l1_scene_blend_weight(confirmed, smooth_st->max_pq) / 2;
+				if (blend)
+					smooth_st->max_pq = dv_l1_blend_pq(smooth_st->max_pq, confirmed, blend);
+			}
 
 			if (smooth_st->max_pq < smooth_st->avg_pq)
 				smooth_st->max_pq = smooth_st->avg_pq;
@@ -1129,7 +1498,7 @@ static inline bool dv_hdr10_l1_analyze_nv21(
 		dw_w, dw_h, src_w, src_h,
 		full_range, uv_is_nv12, swap64,
 		max_pct_100k, y_bias_q10,
-		enable_smooth, false, NULL,
+		enable_smooth, false, NULL, NULL,
 		hist_max, hist_min,
 		crop_st, smooth_st, out);
 }

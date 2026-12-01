@@ -101,7 +101,8 @@ void dv_hdr10_l1_neon_scan_strip(
 	int32_t c_vr, int32_t c_ug, int32_t c_vg, int32_t c_ub,
 	bool uv_is_nv12,
 	uint32_t *hist_max, uint32_t *hist_min,
-	uint64_t *sum_max_io, uint16_t *abs_max_io, uint16_t *abs_min_io)
+	uint64_t *sum_max_io, uint16_t *abs_max_io, uint16_t *abs_min_io,
+	uint16_t *peak_tiles, uint32_t tile_columns)
 {
 	const int16x8_t v_128 = vdupq_n_s16(128);
 	const int32x4_t v_yoff = vdupq_n_s32(y_off);
@@ -119,6 +120,9 @@ void dv_hdr10_l1_neon_scan_strip(
 		const uint8_t *ry0 = y_plane + (size_t)r * y_stride;
 		const uint8_t *ry1 = ry0 + y_stride;
 		const uint8_t *ruv = uv_plane + (size_t)(r >> 1) * uv_stride;
+		/* Each 16x16 tile is one vector width by eight row pairs. */
+		uint16_t *tile_row = peak_tiles ? peak_tiles +
+			((r - r_start) / 16) * tile_columns : NULL;
 		uint32x4_t v_row_sum = vdupq_n_u32(0);
 
 		for (c = x0; c + 16 <= x1; c += 16) {
@@ -155,17 +159,29 @@ void dv_hdr10_l1_neon_scan_strip(
 			int32x4_t nc1 = vzip2q_s32(minc_lo, minc_lo);
 			int32x4_t nc2 = vzip1q_s32(minc_hi, minc_hi);
 			int32x4_t nc3 = vzip2q_s32(minc_hi, minc_hi);
+			uint16x8_t pair_peak = tile_row ? vdupq_n_u16(0) : v_abs_max;
 
 			dv_l1_neon_row16(ry0 + c,
 					 mc0, mc1, mc2, mc3, nc0, nc1, nc2, nc3,
 					 v_yoff, v_ybias, c_y, v_zero, v_4095,
 					 hist_max, hist_min,
-					 &v_row_sum, &v_abs_max, &v_abs_min);
+					 &v_row_sum, &pair_peak, &v_abs_min);
 			dv_l1_neon_row16(ry1 + c,
 					 mc0, mc1, mc2, mc3, nc0, nc1, nc2, nc3,
 					 v_yoff, v_ybias, c_y, v_zero, v_4095,
 					 hist_max, hist_min,
-					 &v_row_sum, &v_abs_max, &v_abs_min);
+					 &v_row_sum, &pair_peak, &v_abs_min);
+			if (tile_row) {
+				uint32_t tile = (c - x0) / 16;
+				uint16_t peak = vmaxvq_u16(pair_peak);
+
+				if (peak > tile_row[tile])
+					tile_row[tile] = peak;
+				if (peak > abs_max)
+					abs_max = peak;
+			} else {
+				v_abs_max = pair_peak;
+			}
 		}
 
 		sum_max += (uint64_t)vaddvq_u32(v_row_sum);
@@ -180,6 +196,7 @@ void dv_hdr10_l1_neon_scan_strip(
 			int32_t db = du * c_ub;
 			int32_t max_c = dr;
 			int32_t min_c = dr;
+			uint16_t *tile_peak = tile_row ? tile_row + (c - x0) / 16 : NULL;
 			uint8_t ys[4];
 			uint32_t k;
 
@@ -207,6 +224,8 @@ void dv_hdr10_l1_neon_scan_strip(
 				hist_min[pmin >> 2]++;
 				if ((uint16_t)pmax > abs_max)
 					abs_max = (uint16_t)pmax;
+				if (tile_peak && (uint16_t)pmax > *tile_peak)
+					*tile_peak = (uint16_t)pmax;
 				if ((uint16_t)pmin < abs_min)
 					abs_min = (uint16_t)pmin;
 			}

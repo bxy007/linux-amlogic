@@ -579,7 +579,8 @@ extern void dv_hdr10_l1_neon_scan_strip(
 	s32 c_vr, s32 c_ug, s32 c_vg, s32 c_ub,
 	bool uv_is_nv12,
 	u32 *hist_max, u32 *hist_min,
-	u64 *sum_max_io, u16 *abs_max_io, u16 *abs_min_io);
+	u64 *sum_max_io, u16 *abs_max_io, u16 *abs_min_io,
+	u16 *peak_tiles, u32 tile_columns);
 
 static void dv_hdr10_l1_scan_neon(
 	const u8 *y_plane, const u8 *uv_plane,
@@ -587,7 +588,7 @@ static void dv_hdr10_l1_scan_neon(
 	u32 x0, u32 x1, u32 y0, u32 y1, u32 row_step,
 	bool full_range, bool uv_is_nv12, s32 y_bias_q10,
 	u32 *hist_max, u32 *hist_min,
-	u64 *sum_max_pq_out, u16 *abs_max_out, u16 *abs_min_out)
+	u64 *sum_max_pq_out, u16 *abs_max_out, u16 *abs_min_out, u16 *peak_tiles)
 {
 	const s32 c_y  = full_range ? 16444 : 19147;
 	const s32 y_off = full_range ? 0 : 16;
@@ -596,6 +597,7 @@ static void dv_hdr10_l1_scan_neon(
 	const s32 c_vg = full_range ? -9396 : -10696;
 	const s32 c_ub = full_range ? 30938 : 35219;
 	const s32 y_bias_plus512 = y_bias_q10 + 512;
+	const u32 tile_columns = (x1 - x0 + DV_HDR10_L1_PEAK_TILE - 1) / DV_HDR10_L1_PEAK_TILE;
 	u64 sum_max = 0;
 	u16 abs_max = 0;
 	u16 abs_min = 4095;
@@ -603,6 +605,8 @@ static void dv_hdr10_l1_scan_neon(
 
 	for (r = y0; r < y1; r += 32) {
 		u32 r_end = r + 32;
+		u16 *strip_peaks = peak_tiles ? peak_tiles +
+			((r - y0) / DV_HDR10_L1_PEAK_TILE) * tile_columns : NULL;
 
 		if (r_end > y1)
 			r_end = y1;
@@ -614,7 +618,7 @@ static void dv_hdr10_l1_scan_neon(
 			c_vr, c_ug, c_vg, c_ub,
 			uv_is_nv12,
 			hist_max, hist_min,
-			&sum_max, &abs_max, &abs_min);
+			&sum_max, &abs_max, &abs_min, strip_peaks, tile_columns);
 		kernel_neon_end();
 		cond_resched();
 	}
@@ -654,6 +658,7 @@ static u32 dv_l1_last_synth_seq;
 static u32 dv_l1_tel_seq;
 static u32 dv_l1_hist_max[DV_HDR10_L1_HIST_BINS];
 static u32 dv_l1_hist_min[DV_HDR10_L1_MIN_HIST_BINS];
+static u16 dv_l1_peak_tiles[DV_HDR10_L1_PEAK_TILES_MAX];
 static struct dv_l1_work_slot dv_l1_work_slots[DV_L1_MAX_ACTIVE_SESSIONS];
 static struct dv_l1_cache_entry dv_l1_cache[DV_L1_CACHE_SIZE];
 static u32 dv_l1_cache_head;
@@ -1163,7 +1168,7 @@ bool dv_hdr10_l1_analyze_vframe_uv(struct vframe_s *vf, u32 session_id,
 			full_range, uv_is_nv12, swap64,
 			xbmc_dv_hdr10_l1_pct, y_bias_q10,
 			xbmc_dv_hdr10_l1_smooth != 0, backlogged,
-			scan_fn,
+			scan_fn, dv_l1_peak_tiles,
 			dv_l1_hist_max, dv_l1_hist_min,
 			&slot->crop_st, &slot->smooth_st, &stats);
 	}
