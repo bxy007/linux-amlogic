@@ -10755,86 +10755,12 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 		md_buf[current_id][ETSI_META_OFFSET-1] = num_levels;
 	}
 
-	if (amdv_multi_dv_mode && (xbmc_dv_vp == 0) &&
-	    ((src_format == FORMAT_DOVI) || (src_format == FORMAT_DOVI_LL)) &&
-	    (is_dv_ll() || custom_sdr_dovi5 || custom_hdr_dovi5) && (total_md_size > ETSI_META_OFFSET))
-	{
-		int cur = current_id & 1;
-		unsigned char *md_index = md_buf[cur] + ETSI_META_OFFSET;
-		unsigned char *md_end_index = md_buf[cur] + total_md_size;
-		unsigned char *combo_index = combo_meta_buffer + ETSI_META_OFFSET;
-		size_t combo_meta_size = ETSI_META_OFFSET;
-		size_t remaining_input = total_md_size - ETSI_META_OFFSET;
-		size_t remaining_space = MD_BUF_SIZE - ETSI_META_OFFSET;
-		uint8_t num_levels = 0;
-		bool level_1_done = false;
-		bool level_5_done = false;
-		unsigned long l1_flags;
-
-		memcpy(combo_meta_buffer, md_buf[cur], ETSI_META_OFFSET);
-
-		while ((md_index < md_end_index) &&
-		       (remaining_input >= 5) && (remaining_space >= 5)) {
-			size_t level_size = get_unaligned_be32(md_index);
-			uint8_t level = md_index[4];
-
-			if (level_size > remaining_input - 5)
-				break;
-			level_size += 5;
-
-			if (level_1_done && !level_5_done && (level > 5) &&
-			    (remaining_space >= LEVEL_5_LENGTH)) {
-				memcpy(combo_index, LEVEL_5_DATA, LEVEL_5_LENGTH);
-				combo_index += LEVEL_5_LENGTH;
-				combo_meta_size += LEVEL_5_LENGTH;
-				remaining_space -= LEVEL_5_LENGTH;
-				num_levels++;
-				level_5_done = true;
-			}
-
-			if (level_size > remaining_space)
-				break;
-
-			if (level > 0) {
-				memcpy(combo_index, md_index, level_size);
-				if (level == 5) {
-					if (level_size >= LEVEL_5_LENGTH)
-						memset(&combo_index[5], 0, 8);
-					level_5_done = true;
-				}
-				combo_index += level_size;
-				combo_meta_size += level_size;
-				remaining_space -= level_size;
-				num_levels++;
-				if (level == 1)
-					level_1_done = true;
-			}
-
-			md_index += level_size;
-			remaining_input -= level_size;
-		}
-
-		if (level_1_done && !level_5_done &&
-		    (remaining_space >= LEVEL_5_LENGTH)) {
-			memcpy(combo_index, LEVEL_5_DATA, LEVEL_5_LENGTH);
-			combo_index += LEVEL_5_LENGTH;
-			combo_meta_size += LEVEL_5_LENGTH;
-			num_levels++;
-		}
-
-		combo_meta_buffer[ETSI_META_OFFSET - 1] = num_levels;
-		/* A reset may invalidate the slot while the replacement is built. */
-		spin_lock_irqsave(&dv_l1_cache_lock, l1_flags);
-		if (!hdr10_synth_dv ||
-		    (cur == (current_id & 1) &&
-		     dv_l1_synth_slot_valid_locked(vf, &synth_expected))) {
-			memcpy(md_buf[cur], combo_meta_buffer, combo_meta_size);
-			total_md_size = combo_meta_size;
-			md_buf_size[cur] = total_md_size;
-			md_buf_levels[cur] = num_levels;
-		}
-		spin_unlock_irqrestore(&dv_l1_cache_lock, l1_flags);
-	}
+	/*
+	 * Preserve source L5 for dovi5 LLDV and custom SDR/HDR. SC2 Core 1
+	 * lacks hardware AOI masking, so dovi5.ko uses L5 to clamp positive
+	 * trim_offset and keep letterbox bars black. Rewriting md_buf in place
+	 * can also corrupt held-frame and TV-led metadata.
+	 */
 
 	if ((debug_dolby & 4) && dump_enable)
 	{
