@@ -153,7 +153,7 @@ int dolby_vision_wait_metadata(struct vframe_s *vf);
 int dolby_vision_update_metadata(struct vframe_s *vf, bool drop_flag);
 int dolby_vision_process
 	(struct vframe_s *vf, u32 display_size,
-	u8 toggle_mode, u8 pps_state);
+	u8 toggle_mode, u8 pps_state, bool display_candidate);
 void dolby_vision_init_receiver(void *pdev);
 void dolby_vision_vf_put(struct vframe_s *vf);
 struct vframe_s *dolby_vision_vf_peek_el(struct vframe_s *vf);
@@ -211,6 +211,7 @@ void dolby_vision_clear_buf(void);
 #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
 bool amdv_hdr_has_policy(const struct vframe_s *vf);
 bool amdv_hdr_wait_wire(struct vframe_s *vf);
+bool amdv_hdr_wait_drop_el(struct vframe_s *vf);
 void amdv_hdr_latch_frame(const struct vframe_s *vf);
 int amdv_get_bypass_selected_dyn_format(struct vframe_s *vf);
 bool amdv_hdr_original_route(struct vframe_s *vf);

@@ -2156,6 +2156,10 @@ static struct vframe_s *vsync_toggle_frame(struct vframe_s *vf, int line)
 			if ((old_w != cur_width) ||
 			    (old_h != cur_height))
 				video_prop_status |= VIDEO_PROP_CHANGE_SIZE;
+#ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
+			if (amdv_hdr_has_policy(vf))
+				dolby_vision_update_metadata(vf, true);
+#endif
 			if (video_vf_put(vf) < 0)
 				check_dispbuf(vf, true);
 			ATRACE_COUNTER(__func__,  __LINE__);
@@ -3025,10 +3029,8 @@ static int video_vdin_buf_info_get(void)
 			VFRAME_EVENT_RECEIVER_BUF_COUNT, (void *)&max_buf_cnt);
 	return max_buf_cnt;
 }
-static inline bool video_vf_dirty_put(struct vframe_s *vf)
+static void video_vf_dirty_put(struct vframe_s *vf)
 {
-	if (!vf->frame_dirty)
-		return false;
 	if (cur_dispbuf != vf) {
 		if (vf->pts != 0) {
 			amlog_mask(LOG_MASK_TIMESTAMP,
@@ -3058,20 +3060,21 @@ static inline bool video_vf_dirty_put(struct vframe_s *vf)
 			}
 		}
 	}
+#ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
+	if (amdv_hdr_has_policy(vf))
+		dolby_vision_update_metadata(vf, true);
+#endif
 	if (video_vf_put(vf) < 0)
 		check_dispbuf(vf, true);
-	return true;
-
 }
 #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
 static bool dvel_status;
 static bool dvel_changed;
 static u32 dvel_size;
-static int dolby_vision_need_wait(void)
+static int dolby_vision_need_wait(struct vframe_s *vf)
 {
-	struct vframe_s *vf;
-
-	vf = video_vf_peek();
+	if (hold_video && amdv_hdr_has_policy(vf))
+		return amdv_hdr_wait_drop_el(vf);
 	if (amdv_hdr_wait_wire(vf))
 		return 1;
 	if ((!is_dolby_vision_enable() && !amdv_hdr_has_policy(vf)) ||
@@ -3341,7 +3344,14 @@ static void dolby_vision_proc(
 		}
 		dolby_vision_process(
 			disp_vf, frame_size,
-			toggle_mode, pps_state);
+			toggle_mode, pps_state,
+			disp_vf && disp_vf == layer->dispbuf &&
+			!is_local_vf(disp_vf) && !disp_vf->frame_dirty &&
+			!(disp_vf->flag & VFRAME_FLAG_DROP_FRAME) &&
+			((disp_vf->type & VIDTYPE_COMPRESS) ?
+			 disp_vf->compWidth && disp_vf->compHeight :
+			 disp_vf->width && disp_vf->height) &&
+			!hold_video && !atomic_read(&video_pause_flag));
 		if (amdv_hdr_has_policy(disp_vf)) {
 			struct vframe_s *el = NULL;
 
@@ -3357,32 +3367,108 @@ static void dolby_vision_proc(
 	return;
 }
 
-/* 1: drop fail; 0: drop success*/
-static int dolby_vision_drop_frame(void)
+#endif
+
+/* Wait on the same queued frame selected by the caller. */
+static bool video_vf_drop(struct vframe_s *vf, bool dirty)
 {
-	struct vframe_s *vf;
+#ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
+	bool managed = amdv_hdr_has_policy(vf);
+	bool legacy_dv = !managed && !dirty &&
+		is_dolby_vision_enable() && is_dovi_frame(vf);
 
-	if (dolby_vision_need_wait()) {
-		if (debug_flag & DEBUG_FLAG_OMX_DV_DROP_FRAME)
-			pr_info("drop frame need wait!\n");
-		return 1;
-	}
+	if ((managed && amdv_hdr_wait_drop_el(vf)) ||
+	    (legacy_dv && dolby_vision_wait_metadata(vf) == 1))
+		return false;
+#endif
 	vf = video_vf_get();
+	if (!vf)
+		return false;
 
-	if (debug_flag & DEBUG_FLAG_OMX_DV_DROP_FRAME)
-		pr_info("drop vf %p, index %d, pts %d\n",
-			vf, vf->omx_index, vf->pts);
+	if (dirty) {
+		video_vf_dirty_put(vf);
+		return true;
+	}
 
-	dolby_vision_update_metadata(vf, true);
+#ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
+	if (managed || legacy_dv)
+		dolby_vision_update_metadata(vf, true);
+#endif
 	if (video_vf_put(vf) < 0)
 		check_dispbuf(vf, true);
-
-	if (debug_flag & DEBUG_FLAG_OMX_DV_DROP_FRAME)
-		pr_info("drop vf %p done\n", vf);
-
-	return 0;
+	return true;
 }
+
+static bool video_vf_drop_flagged(struct vframe_s **vf)
+{
+	while (*vf && ((*vf)->flag & VFRAME_FLAG_DROP_FRAME)) {
+		if (!video_vf_drop(*vf, false))
+			return false;
+		video_drop_vf_cnt++;
+		if (debug_flag & DEBUG_FLAG_PRINT_DROP_FRAME)
+			pr_info("#line %d: drop frame: drop count %d\n",
+				__LINE__, video_drop_vf_cnt);
+		*vf = video_vf_peek();
+	}
+	return true;
+}
+
+static bool video_vf_drop_indexed(struct vframe_s **vf,
+				  unsigned int *dovi_budget)
+{
+#ifndef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
+	(void)dovi_budget;
 #endif
+	while (*vf) {
+		bool omx_indexed = omx_need_drop_frame_num > 0 &&
+			(!omx_drop_done || !omx_run) && omx_secret_mode;
+#ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
+		bool managed;
+		bool legacy_dv;
+
+		if (!dovi_drop_flag && !omx_indexed)
+			break;
+		managed = amdv_hdr_has_policy(*vf);
+		legacy_dv = !managed && is_dolby_vision_enable() &&
+			is_dovi_frame(*vf);
+
+		if (dovi_drop_flag && (managed || legacy_dv)) {
+			u32 max_drop_index = omx_run ? omx_need_drop_frame_num :
+				dovi_drop_frame_num;
+
+			if ((*vf)->omx_index <= max_drop_index) {
+				if (!*dovi_budget)
+					return !managed;
+				if (!video_vf_drop(*vf, false))
+					return false;
+				--*dovi_budget;
+				*vf = video_vf_peek();
+				continue;
+			}
+			if (omx_run) {
+				dovi_drop_flag = false;
+				omx_drop_done = true;
+			}
+		}
+		if (legacy_dv)
+			break;
+#endif
+		if (!omx_indexed)
+			break;
+		if ((*vf)->omx_index > (u32)omx_need_drop_frame_num) {
+			omx_drop_done = true;
+			break;
+		}
+		if (!video_vf_drop(*vf, false))
+			return false;
+		video_drop_vf_cnt++;
+		if (debug_flag & DEBUG_FLAG_PRINT_DROP_FRAME)
+			pr_info("#line %d: drop frame: drop count %d\n",
+				__LINE__, video_drop_vf_cnt);
+		*vf = video_vf_peek();
+	}
+	return true;
+}
 
 /* patch for 4k2k bandwidth issue, skiw mali and vpu mif */
 static void dmc_adjust_for_mali_vpu(unsigned int width,
@@ -4611,6 +4697,7 @@ static irqreturn_t vsync_isr_in(int irq, void *dev_id)
 	s32 vout_type;
 	struct vframe_s *vf;
 	bool show_nosync = false;
+	unsigned int dovi_drop_budget = 10;
 	int toggle_cnt;
 #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
 	struct vframe_s *dv_new_vf = NULL;
@@ -4773,8 +4860,9 @@ static irqreturn_t vsync_isr_in(int irq, void *dev_id)
 	vsync_notify_video_composer();
 #endif
 
+	vf = video_vf_peek();
 #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
-	if (is_dolby_vision_enable()) {
+	if (is_dolby_vision_enable() || amdv_hdr_has_policy(vf)) {
 		char *provider_name = NULL;
 
 		if (vd1_path_id == VFM_PATH_PIP) {
@@ -4793,95 +4881,10 @@ static irqreturn_t vsync_isr_in(int irq, void *dev_id)
 				dolby_vision_set_provider(dv_provider);
 		}
 	}
-
-	if (is_dolby_vision_enable() && dovi_drop_flag) {
-		struct vframe_s *vf = NULL;
-		unsigned int cnt = 10;
-		int max_drop_index;
-
-		if (debug_flag & DEBUG_FLAG_OMX_DV_DROP_FRAME)
-			pr_info("dovi_drop_frame_num %d, omx_run %d\n",
-				dovi_drop_frame_num, omx_run);
-		while (cnt--) {
-			vf = video_vf_peek();
-			if (vf && is_dovi_frame(vf)) {
-				max_drop_index = omx_run ?
-				omx_need_drop_frame_num : dovi_drop_frame_num;
-
-				if (max_drop_index >= vf->omx_index) {
-					if (dolby_vision_drop_frame() == 1)
-						break;
-				} else if (omx_run &&
-					   (vf->omx_index >
-					   omx_need_drop_frame_num)) {
-					/* all drop done*/
-					dovi_drop_flag = false;
-					omx_drop_done = true;
-					if (debug_flag &
-					    DEBUG_FLAG_OMX_DV_DROP_FRAME)
-						pr_info("dolby vision drop done\n");
-					break;
-				} else
-					break;
-			} else {
-				break;
-			}
-		}
-	}
 #endif
 
-	if (omx_need_drop_frame_num > 0 &&
-		(!omx_drop_done || !omx_run) &&
-		omx_secret_mode) {
-		struct vframe_s *vf = NULL;
-
-		while (1) {
-			vf = video_vf_peek();
-
-#ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
-			if (is_dolby_vision_enable()
-				&& vf && is_dovi_frame(vf)) {
-				break;
-			}
-#endif
-			if (!vf)
-				break;
-
-			if (omx_need_drop_frame_num >= vf->omx_index) {
-				vf = video_vf_get();
-				if (video_vf_put(vf) < 0)
-					check_dispbuf(vf, true);
-				video_drop_vf_cnt++;
-				if (debug_flag & DEBUG_FLAG_PRINT_DROP_FRAME)
-					pr_info("#line %d: drop frame: drop count %d\n",
-						__LINE__, video_drop_vf_cnt);
-			} else {
-				omx_drop_done = true;
-				break;
-			}
-		}
-	}
-
-	vf = video_vf_peek();
-
-	while (vf && (vf->flag & VFRAME_FLAG_DROP_FRAME)) {
-#ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
-		if (is_dolby_vision_enable() && is_dovi_frame(vf)) {
-			if (dolby_vision_drop_frame() == 1)
-				break;
-		} else
-#endif
-		{
-			vf = video_vf_get();
-			if (video_vf_put(vf) < 0)
-				check_dispbuf(vf, true);
-		}
-		video_drop_vf_cnt++;
-		if (debug_flag & DEBUG_FLAG_PRINT_DROP_FRAME)
-			pr_info("#line %d: drop frame: drop count %d\n",
-				__LINE__, video_drop_vf_cnt);
-		vf = video_vf_peek();
-	}
+	if (video_vf_drop_indexed(&vf, &dovi_drop_budget))
+		video_vf_drop_flagged(&vf);
 
 	if (vf) {
 		if (glayer_info[0].display_path_id == VFM_PATH_AUTO) {
@@ -4999,7 +5002,9 @@ static irqreturn_t vsync_isr_in(int irq, void *dev_id)
 #endif
 #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
 	/* check video frame before VECM process */
-	if (is_dolby_vision_enable() && vf &&
+	if (is_dolby_vision_enable() && vf && !vf->frame_dirty &&
+	    !(vf->flag & VFRAME_FLAG_DROP_FRAME) &&
+	    !amdv_hdr_has_policy(vf) &&
 	    (vd1_path_id == VFM_PATH_AMVIDEO ||
 	     vd1_path_id == VFM_PATH_DEF ||
 	     vd1_path_id == VFM_PATH_AUTO)) {
@@ -5404,6 +5409,13 @@ static irqreturn_t vsync_isr_in(int irq, void *dev_id)
 	judge_3d_fa_out_mode();
 
 	while (vf && !video_suspend) {
+		if (!video_vf_drop_indexed(&vf, &dovi_drop_budget) || !vf)
+			break;
+		if (vf->flag & VFRAME_FLAG_DROP_FRAME) {
+			if (!video_vf_drop_flagged(&vf))
+				break;
+			continue;
+		}
 		if (debug_flag & DEBUG_FLAG_OMX_DEBUG_DROP_FRAME) {
 			pr_info("next pts= %x,index %x,pcr = %x,vpts = %x\n",
 				vf->pts, vf->omx_index,
@@ -5413,8 +5425,14 @@ static irqreturn_t vsync_isr_in(int irq, void *dev_id)
 			&& !(debug_flag
 				& DEBUG_FLAG_OMX_DISABLE_DROP_FRAME)) {
 #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
-			if (is_dolby_vision_enable() && vf &&
-			    is_dovi_frame(vf)) {
+			if (amdv_hdr_has_policy(vf)) {
+				if (!video_vf_drop(vf, false))
+					break;
+				video_drop_vf_cnt++;
+				vf = video_vf_peek();
+				continue;
+			}
+			if (is_dolby_vision_enable() && is_dovi_frame(vf)) {
 				if (debug_flag & DEBUG_FLAG_OMX_DV_DROP_FRAME)
 					pr_info("dovi ignore continuous drop\n");
 				/* if (omx_run)
@@ -5447,6 +5465,10 @@ static irqreturn_t vsync_isr_in(int irq, void *dev_id)
 #if defined(CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_VECM)
 			int iret1 = 0, iret2 = 0;
 #endif
+			bool trick_frame;
+#ifdef CONFIG_AMLOGIC_MEDIA_VSYNC_RDMA
+			bool trick_di_post = false;
+#endif
 
 			ATRACE_COUNTER(MODULE_NAME,  __LINE__);
 			if (debug_flag & DEBUG_FLAG_PTS_TRACE) {
@@ -5472,11 +5494,16 @@ static irqreturn_t vsync_isr_in(int irq, void *dev_id)
 			}
 			amlog_mask_if(toggle_cnt > 0, LOG_MASK_FRAMESKIP,
 				      "skipped\n");
+			if (vf->frame_dirty) {
+				if (video_vf_drop(vf, true))
+					vf = NULL;
+				break;
+			}
 #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
 			if ((vd1_path_id == VFM_PATH_AMVIDEO ||
 			     vd1_path_id == VFM_PATH_DEF ||
 			     vd1_path_id == VFM_PATH_AUTO) &&
-			    dolby_vision_need_wait())
+			    dolby_vision_need_wait(vf))
 				break;
 #endif
 #if ENABLE_UPDATE_HDR_FROM_USER
@@ -5540,7 +5567,9 @@ static irqreturn_t vsync_isr_in(int irq, void *dev_id)
 				func_div(vf->ready_clock[1], 1000),
 				func_div(vf->ready_clock[0], 1000));
 			}
-			if (video_vf_dirty_put(vf)) {
+			if (vf->frame_dirty) {
+				video_vf_dirty_put(vf);
+				vf = NULL;
 				ATRACE_COUNTER(MODULE_NAME,  __LINE__);
 				break;
 			}
@@ -5570,7 +5599,15 @@ static irqreturn_t vsync_isr_in(int irq, void *dev_id)
 				break; // not render err crc frame
 			}
 #endif
-			path0_new_frame = vsync_toggle_frame(vf, __LINE__);
+			trick_frame = trickmode_fffb == 1;
+			if (trick_frame) {
+				trickmode_vpts = vf->pts;
+#ifdef CONFIG_AMLOGIC_MEDIA_VSYNC_RDMA
+				trick_di_post = is_di_post_mode(vf);
+#endif
+			}
+			vf = vsync_toggle_frame(vf, __LINE__);
+			path0_new_frame = vf;
 			if (hold_video)
 				path0_new_frame = NULL;
 
@@ -5582,21 +5619,21 @@ static irqreturn_t vsync_isr_in(int irq, void *dev_id)
 				do_gettimeofday(&end3);
 
 #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
-			if (vd1_path_id == VFM_PATH_AMVIDEO ||
-			    vd1_path_id == VFM_PATH_DEF ||
-			    vd1_path_id == VFM_PATH_AUTO)
+			if (path0_new_frame &&
+			    (vd1_path_id == VFM_PATH_AMVIDEO ||
+			     vd1_path_id == VFM_PATH_DEF ||
+			     vd1_path_id == VFM_PATH_AUTO))
 				dv_new_vf = dvel_toggle_frame(vf, true);
-			if (hold_video)
+			if (!path0_new_frame)
 				dv_new_vf = NULL;
 #endif
 			if (performance_debug & DEBUG_FLAG_VSYNC_PROCESS_TIME)
 				do_gettimeofday(&end4);
 
-			if (trickmode_fffb == 1) {
-				trickmode_vpts = vf->pts;
+			if (trick_frame) {
 #ifdef CONFIG_AMLOGIC_MEDIA_VSYNC_RDMA
 				/* FIXME: replace is_di_on */
-				if (is_di_post_mode(vf)) {
+				if (trick_di_post) {
 					atomic_set(&trickmode_framedone, 1);
 					video_notify_flag |=
 					    VIDEO_NOTIFY_TRICK_WAIT;
@@ -5672,6 +5709,11 @@ static irqreturn_t vsync_isr_in(int irq, void *dev_id)
 					"sys.time = 0x%x, video time = 0x%x\n",
 					timestamp_pcrscr_get(),
 					timestamp_vpts_get());
+					if (vf->frame_dirty) {
+						if (video_vf_drop(vf, true))
+							vf = NULL;
+						break;
+					}
 #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
 					if ((vd1_path_id ==
 					     VFM_PATH_AMVIDEO ||
@@ -5679,7 +5721,7 @@ static irqreturn_t vsync_isr_in(int irq, void *dev_id)
 					     VFM_PATH_DEF ||
 					     vd1_path_id ==
 					     VFM_PATH_AUTO) &&
-					    dolby_vision_need_wait())
+					    dolby_vision_need_wait(vf))
 						break;
 #endif
 
@@ -5718,17 +5760,23 @@ static irqreturn_t vsync_isr_in(int irq, void *dev_id)
 								__LINE__);
 						break;
 					}
-					path0_new_frame =
-					vsync_toggle_frame(vf, __LINE__);
+					if (vf->frame_dirty) {
+						video_vf_dirty_put(vf);
+						vf = NULL;
+						break;
+					}
+					vf = vsync_toggle_frame(vf, __LINE__);
+					path0_new_frame = vf;
 					if (hold_video)
 						path0_new_frame = NULL;
 #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
-					if (vd1_path_id == VFM_PATH_AMVIDEO ||
-					    vd1_path_id == VFM_PATH_DEF ||
-					    vd1_path_id == VFM_PATH_AUTO)
+					if (path0_new_frame &&
+					    (vd1_path_id == VFM_PATH_AMVIDEO ||
+					     vd1_path_id == VFM_PATH_DEF ||
+					     vd1_path_id == VFM_PATH_AUTO))
 						dv_new_vf =
 						dvel_toggle_frame(vf, true);
-					if (hold_video)
+					if (!path0_new_frame)
 						dv_new_vf = NULL;
 #endif
 					frame_repeat_count = 0;
@@ -5757,7 +5805,7 @@ static irqreturn_t vsync_isr_in(int irq, void *dev_id)
 	if (video_suspend)
 		goto exit;
 #ifdef INTERLACE_FIELD_MATCH_PROCESS
-	if (interlace_field_type_need_match(vout_type, vf)) {
+	if (vf && interlace_field_type_need_match(vout_type, vf)) {
 		if (field_matching_count++ == FIELD_MATCH_THRESHOLD) {
 			field_matching_count = 0;
 			/* adjust system time to get one more field toggle */
@@ -8124,8 +8172,9 @@ static void set_omx_pts(u32 *p)
 #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
 			if (!dovi_drop_flag && omx_need_drop_frame_num > 0) {
 				vf = vf_peek(RECEIVER_NAME);
-				if (is_dolby_vision_enable() &&
-				    vf && is_dovi_frame(vf)) {
+				if (amdv_hdr_has_policy(vf) ||
+				    (vf && is_dolby_vision_enable() &&
+				     is_dovi_frame(vf))) {
 					if (debug_flag &
 						DEBUG_FLAG_OMX_DV_DROP_FRAME)
 					pr_info("will drop %d in vsync\n",
@@ -8156,8 +8205,8 @@ static void set_omx_pts(u32 *p)
 		while (try_cnt--) {
 			vf = vf_peek(RECEIVER_NAME);
 #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
-			if (is_dolby_vision_enable() &&
-			    vf && is_dovi_frame(vf)) {
+			if (vf && (amdv_hdr_has_policy(vf) ||
+			   (is_dolby_vision_enable() && is_dovi_frame(vf)))) {
 				if (debug_flag &
 					DEBUG_FLAG_OMX_DV_DROP_FRAME)
 					pr_info("dovi will drop %d in vsync\n",

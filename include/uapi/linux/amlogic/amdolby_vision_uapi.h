@@ -149,6 +149,7 @@ enum amdv_fallback_reason {
 /* struct amdv_hdr_state_snapshot.policy_caps */
 #define AMDV_HDR_POLICY_CAP_DISCARD_METADATA (1U << 0)
 #define AMDV_HDR_POLICY_CAP_VP_AUTO          (1U << 1)
+#define AMDV_HDR_POLICY_CAP_WIRE_STAGE       (1U << 2)
 
 struct amdv_hdr_state_snapshot {
 	__u32 version;
@@ -187,6 +188,8 @@ struct amdv_hdr_state_snapshot {
 /* Request mode describes HDMI signaling. VP1/2 use IPT internally. */
 #define AMDV_HDR_WIRE_VP_SHIFT    5
 #define AMDV_HDR_WIRE_VP_MASK     (3U << AMDV_HDR_WIRE_VP_SHIFT)
+/* GET status only. The display layer has accepted a frame for this token. */
+#define AMDV_HDR_WIRE_F_ATTEMPTED (1U << 7)
 
 struct amdv_hdr_wire_request {
 	__u32 version;
