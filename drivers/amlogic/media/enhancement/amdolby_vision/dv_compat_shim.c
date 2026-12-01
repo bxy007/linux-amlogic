@@ -159,6 +159,11 @@ static int cp_adapter(enum signal_format_enum in_format,
 		amdv_set_l11(NULL, NULL);
 		return -1;
 	}
+	if ((in_format != FORMAT_DOVI && in_format != FORMAT_HDR10 &&
+	     in_format != FORMAT_SDR && in_format != FORMAT_HLG) ||
+	    (out_format != FORMAT_DOVI && out_format != FORMAT_HDR10 &&
+	     out_format != FORMAT_SDR))
+		return -EINVAL;
 
 	memset(m, 0, sizeof(*m));
 	m->num_input = DV5_NUM_INPUTS;
@@ -239,6 +244,8 @@ static int cp_adapter(enum signal_format_enum in_format,
 	flag = blob_funcs->multi_control_path(m);
 	if (flag)
 		dvshim_dbg(DVSHIM_CP, "multi_control_path ret=%d\n", flag);
+	if (flag < 0)
+		return flag;
 
 	memcpy(&output->comp_reg, &m->core1[0].comp_reg, sizeof(output->comp_reg));
 	memcpy(&output->dm_reg1, &m->core1[0].dm_reg, sizeof(output->dm_reg1));
@@ -271,8 +278,6 @@ static int cp_adapter(enum signal_format_enum in_format,
 		dvshim_dbg(DVSHIM_OUT, "dm3= %s\n", b);
 	}
 
-	if (flag < 0)
-		return flag;
 	ret = 0;
 	if (flag & DV5_CP_FLAG_BLOB_CHANGE_TC)
 		ret |= DV5_CP_FLAG_CHANGE_TC;
@@ -320,7 +325,7 @@ static void mp_release_adapter(void)
 
 int register_dv5shim_func(const struct dv5_funcs *f)
 {
-	if (!f)
+	if (!f || !f->multi_control_path)
 		return -1;
 
 	blob_funcs = f;
