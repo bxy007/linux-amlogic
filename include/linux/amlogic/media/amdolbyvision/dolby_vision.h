@@ -228,6 +228,9 @@ u32 dv_hdr10_l1_current_reset_seq(void);
 bool dv_hdr10_l1_analyze_vframe(struct vframe_s *vf, u32 session_id,
 				u64 frame_id, u32 enqueue_seq, int dw_ratio,
 				bool backlogged);
+bool dv_hdr10_l1_analyze_vframe_uv(struct vframe_s *vf, u32 session_id,
+				   u64 frame_id, u32 enqueue_seq, int dw_ratio,
+				   bool backlogged, bool dw_nv12);
 void dv_hdr10_l1_reset(void);
 #else
 static inline int amdv_get_bypass_selected_dyn_format(struct vframe_s *vf)
@@ -266,6 +269,12 @@ static inline bool dv_hdr10_l1_analyze_vframe(struct vframe_s *vf,
 					      u32 session_id,
 					      u64 frame_id, u32 enqueue_seq,
 					      int dw_ratio, bool backlogged)
+{
+	return false;
+}
+static inline bool dv_hdr10_l1_analyze_vframe_uv(struct vframe_s *vf, u32 session_id,
+					       u64 frame_id, u32 enqueue_seq,
+					       int dw_ratio, bool backlogged, bool dw_nv12)
 {
 	return false;
 }

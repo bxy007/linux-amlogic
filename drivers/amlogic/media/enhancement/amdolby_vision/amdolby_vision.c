@@ -566,7 +566,7 @@ MODULE_PARM_DESC(xbmc_dv_hdr10_l1_smooth,
 static u32 xbmc_dv_hdr10_l1_flags = 0;
 module_param(xbmc_dv_hdr10_l1_flags, uint, 0664);
 MODULE_PARM_DESC(xbmc_dv_hdr10_l1_flags,
-		 "\n bit0:swap64 bit1:nv12 bit2:y_half_lsb_bias bit3:zero_l5 bit4:log30 bit5:force_scalar\n");
+		 "\n bit0:swap64 bit1:swap_uv bit2:y_half_lsb_bias bit3:zero_l5 bit4:log30 bit5:force_scalar\n");
 
 #if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
 #include <asm/neon.h>
@@ -1010,9 +1010,9 @@ static bool dv_hdr10_l1_lookup(const struct vframe_s *vf,
 	return false;
 }
 
-bool dv_hdr10_l1_analyze_vframe(struct vframe_s *vf, u32 session_id,
-				u64 frame_id, u32 enqueue_seq, int dw_ratio,
-				bool backlogged)
+bool dv_hdr10_l1_analyze_vframe_uv(struct vframe_s *vf, u32 session_id,
+				   u64 frame_id, u32 enqueue_seq, int dw_ratio,
+				   bool backlogged, bool dw_nv12)
 {
 	const struct canvas_config_s *c0, *c1;
 	u32 src_w, src_h, dw_w, dw_h, y_stride, uv_stride, uv_h;
@@ -1106,8 +1106,7 @@ bool dv_hdr10_l1_analyze_vframe(struct vframe_s *vf, u32 session_id,
 	codec_mm_dma_flush(uv_virt, (int)uv_size, DMA_FROM_DEVICE);
 
 	full_range = ((vf->signal_type >> 25) & 0x1) != 0;
-	uv_is_nv12 = ((vf->type & VIDTYPE_VIU_NV12) != 0) ^
-		     ((l1_flags & 0x2) != 0);
+	uv_is_nv12 = dw_nv12 ^ ((l1_flags & 0x2) != 0);
 	y_bias_q10 = (l1_flags & 0x4) ? 7180 : 0;
 
 	mutex_lock(&dv_l1_work_lock);
@@ -1212,6 +1211,16 @@ bool dv_hdr10_l1_analyze_vframe(struct vframe_s *vf, u32 session_id,
 			stats.active_top, stats.active_bottom,
 			stats.scene_cut);
 	return true;
+}
+EXPORT_SYMBOL(dv_hdr10_l1_analyze_vframe_uv);
+
+bool dv_hdr10_l1_analyze_vframe(struct vframe_s *vf, u32 session_id,
+				u64 frame_id, u32 enqueue_seq, int dw_ratio,
+				bool backlogged)
+{
+	return dv_hdr10_l1_analyze_vframe_uv(vf, session_id, frame_id, enqueue_seq,
+					    dw_ratio, backlogged,
+					    vf && (vf->type & VIDTYPE_VIU_NV12));
 }
 EXPORT_SYMBOL(dv_hdr10_l1_analyze_vframe);
 
