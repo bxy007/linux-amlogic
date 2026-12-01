@@ -668,6 +668,7 @@ static bool dv_l1_applied_setting_from_synth;
 
 struct dv_l1_meta_slot {
 	bool is_synth;
+	bool new_blob;
 	u32 session;
 	u64 frame_id;
 	u32 seq;
@@ -1619,7 +1620,6 @@ static int current_id = 1;
 static int backup_comp_size;
 static int backup_md_size;
 static u32 md_buf_size[2];
-static u8 md_buf_levels[2];
 static struct dovi_setting_s dovi_setting;
 static struct dovi_setting_s new_dovi_setting;
 
@@ -4951,6 +4951,9 @@ static inline size_t reverse_dv_meta(
 
 #define ETSI_META_OFFSET 71
 
+/* Owned by the video sink's primary vsync path through control_path(). */
+static u8 sdr_boost_md_buf[MD_BUF_SIZE];
+
 static u16 dv_rpu_level6_max_cll(const u8 *md, size_t size)
 {
 	const u8 *block;
@@ -4975,6 +4978,140 @@ static u16 dv_rpu_level6_max_cll(const u8 *md, size_t size)
 	}
 
 	return 0;
+}
+
+static int dv_sdr_cap_l3_offset(u8 *field, u16 l1_pq, int limit)
+{
+	u16 offset = min_t(u16, get_unaligned_be16(field),
+			   (limit + 4096 - l1_pq) / 2);
+
+	put_unaligned_be16(offset, field);
+	return l1_pq + 2 * offset - 4096;
+}
+
+static bool dv_sdr_boost_new_md(u8 *md, size_t size, u16 cap_pq)
+{
+	u8 *l1 = NULL, *l3 = NULL;
+	u8 *block;
+	size_t remaining;
+	u16 min_pq, avg_pq, max_pq;
+	u8 count;
+
+	if (size < ETSI_META_OFFSET)
+		return false;
+	block = md + ETSI_META_OFFSET;
+	remaining = size - ETSI_META_OFFSET;
+
+	/* Validate the complete extension layout before modifying any field. */
+	for (count = md[ETSI_META_OFFSET - 1]; count; count--) {
+		size_t payload_size;
+		u8 **level;
+
+		if (remaining < 5)
+			return false;
+		payload_size = get_unaligned_be32(block);
+		if (payload_size > remaining - 5)
+			return false;
+		if (block[4] == 1 || block[4] == 3) {
+			level = block[4] == 1 ? &l1 : &l3;
+			if (*level || payload_size != 6 ||
+			    get_unaligned_be16(block + 5) > 4095 ||
+			    get_unaligned_be16(block + 7) > 4095 ||
+			    get_unaligned_be16(block + 9) > 4095)
+				return false;
+			*level = block + 5;
+		}
+		block += payload_size + 5;
+		remaining -= payload_size + 5;
+	}
+	if (remaining || (l3 && !l1))
+		return false;
+
+	if (get_unaligned_be16(md + 66) > cap_pq)
+		put_unaligned_be16(cap_pq, md + 66);
+	if (!l1)
+		return true;
+
+	max_pq = min(cap_pq, get_unaligned_be16(l1 + 2));
+	avg_pq = min(max_pq, get_unaligned_be16(l1 + 4));
+	min_pq = min(avg_pq, get_unaligned_be16(l1));
+	put_unaligned_be16(max_pq, l1 + 2);
+	put_unaligned_be16(avg_pq, l1 + 4);
+	put_unaligned_be16(min_pq, l1);
+	if (l3) {
+		int effective_max, effective_avg;
+
+		/* Lower the offsets only when the effective cap or order requires it. */
+		effective_max = dv_sdr_cap_l3_offset(l3 + 2, max_pq, cap_pq);
+		effective_avg = dv_sdr_cap_l3_offset(l3 + 4, avg_pq, effective_max);
+		dv_sdr_cap_l3_offset(l3, min_pq, effective_avg);
+	}
+
+	return true;
+}
+
+static void dv_source_meta_dtm(u8 *md, size_t size, bool sdr)
+{
+	u8 *block = md + ETSI_META_OFFSET;
+	size_t remaining = size - ETSI_META_OFFSET;
+	u16 source_max_pq = get_unaligned_be16(md + 66);
+	u8 count = 0;
+
+	/* Preserve the legacy blob's L1 floor and extension-count policy. */
+	while (remaining >= 5) {
+		size_t payload_size = get_unaligned_be32(block);
+		u8 level = block[4];
+
+		if (payload_size > remaining - 5) {
+			pr_err("source_meta_dtm - invalid metadata: Level size exceeds remaining input\n");
+			break;
+		}
+		if (level == 1 && payload_size >= 4) {
+			if (!sdr || source_max_pq > 3079 ||
+			    get_unaligned_be16(block + 7) > source_max_pq) {
+				if (get_unaligned_be16(block + 5) < 17)
+					put_unaligned_be16(17, block + 5);
+				count++;
+			}
+		} else if (level >= 1 && !sdr) {
+			count++;
+		}
+		block += payload_size + 5;
+		remaining -= payload_size + 5;
+	}
+	md[ETSI_META_OFFSET - 1] = count;
+}
+
+static bool dv_sdr_boost_old_md(u8 *md, size_t size, u16 cap_pq,
+			       bool legacy_ll, bool sdr)
+{
+	bool capped = cap_pq && get_unaligned_be16(md + 66) > cap_pq;
+
+	if (capped)
+		put_unaligned_be16(cap_pq, md + 66);
+	if ((legacy_ll || capped) && size > ETSI_META_OFFSET)
+		dv_source_meta_dtm(md, size, sdr);
+	return capped || legacy_ll;
+}
+
+static u32 dv_sdr_boost_max_cll(const u8 *md, size_t size,
+			       const struct vframe_s *vf, bool synthesized)
+{
+	u32 max_cll = dv_rpu_level6_max_cll(md, size);
+
+	if (max_cll)
+		return max_cll;
+	if (vf && vf->prop.master_display_colour.content_light_level.present_flag) {
+		max_cll = vf->prop.master_display_colour.content_light_level.max_content;
+		if (max_cll >= 100 && max_cll <= 10000)
+			return max_cll;
+	}
+	if (!synthesized) {
+		max_cll = READ_ONCE(xbmc_dv_md_level_6_max_cll);
+		if (max_cll)
+			return max_cll;
+	}
+	return READ_ONCE(xbmc_dv_hdr10_max_cll);
 }
 
 #define LEVEL_5_LENGTH 13
@@ -7980,8 +8117,6 @@ static int parse_sei_and_meta(struct vframe_s *vf,
 		backup_md_size = *total_md_size;
 		if (!drop_flag) {
 			md_buf_size[next_id] = *total_md_size;
-			md_buf_levels[next_id] =
-				md_buf[next_id][ETSI_META_OFFSET-1];
 			memset(&dv_l1_meta_slots[next_id], 0,
 			       sizeof(dv_l1_meta_slots[next_id]));
 		}
@@ -8139,6 +8274,7 @@ static int dv_parse_synth_rbsp(u8 *rpu_buf, u32 rpu_len, int next_id,
 static int dv_hdr10_l1_parse_rpu(struct vframe_s *vf,
 				 const struct dv_hdr10_l1_frame_stats *st,
 				 const struct hdr10_parameter *hp,
+				 bool full_range,
 				 int *total_comp_size,
 				 int *total_md_size,
 				 int *out_next_id,
@@ -8206,7 +8342,7 @@ static int dv_hdr10_l1_parse_rpu(struct vframe_s *vf,
 	rp.max_fall = (u16)min_t(u32, max_fall, 65535U);
 	rp.scene_refresh = st->scene_cut ? 1 : 0;
 	dv_hdr10_l1_l9_from_mdcv(&rp, mdc);
-	rp.full_range = st->full_range ? 1 : 0;
+	rp.full_range = full_range;
 	dv_hdr10_l1_normalize_rpu_params(&rp);
 
 	/*
@@ -8237,22 +8373,31 @@ static int dv_hdr10_l1_parse_rpu(struct vframe_s *vf,
 	return 0;
 }
 
+static bool dv_hdr_valid_mdcv(const struct vframe_master_display_colour_s *mdc)
+{
+	return mdc->present_flag && mdc->luminance[0] >= 100U * 10000U &&
+	       mdc->luminance[0] <= 10000U * 10000U;
+}
+
 static noinline int dv_hdr_parse_dynamic_rpu(struct vframe_s *vf,
 				 const struct dv_hdr_route *route,
 				 struct dv_out_meta_state *out,
-				 enum cp_signal_range_enum signal_range,
+				 bool full_range,
 				 int *total_comp_size, int *total_md_size)
 {
 	struct dv_hdr_frame_snapshot *snap = &dv_cur_frame_dyn_snap;
 	struct dv_hdr10_l1_rpu_params *rp = &out->rpu;
 	struct dv_hdr10_l1_frame_stats crop;
 	struct vframe_master_display_colour_s mdc;
+	const struct vframe_master_display_colour_s *frame_mdc =
+		&vf->prop.master_display_colour;
 	union {
 		struct dv_hdr10plus_metadata hdr10plus;
 		struct dv_cuva_metadata cuva;
 	} metadata;
 	u8 rbsp[DV_DYN_HDR_RBSP_MAX_BYTES];
 	u32 size, max_nits = 0, min_lum = 0;
+	u32 max_cll = 0, max_fall = 0;
 	int next_id = current_id ^ 1;
 	unsigned long flags;
 	bool vivid = route->family == AMDV_DYN_FMT_VIVID;
@@ -8265,7 +8410,7 @@ static noinline int dv_hdr_parse_dynamic_rpu(struct vframe_s *vf,
 		return -ESTALE;
 	}
 	mdc = snap->mdc;
-	rp->full_range = signal_range == SIGNAL_RANGE_FULL;
+	rp->full_range = full_range;
 	out->session_id = snap->hdr10_l1_session ?: snap->cookie;
 	out->frame_id = snap->hdr10_l1_frame_id ?: snap->frame_id;
 	if (vivid)
@@ -8283,19 +8428,29 @@ static noinline int dv_hdr_parse_dynamic_rpu(struct vframe_s *vf,
 		    (dolby_vision_flags & FLAG_DISABLE_COMPOSER)))
 		return -EOPNOTSUPP;
 
-	/* The 8.4 reshaper describes a nominal 1000-nit HLG reference display.
-	 * Preserve the stream's static mastering characteristics in L6. */
-	if (mdc.present_flag && mdc.luminance[0] >= 1000000 &&
-	    mdc.luminance[0] <= 100000000) {
+	/*
+	 * Decoder-configured container metadata travels with the frame. Use
+	 * that fallback per field so a partial CLL update keeps its companion.
+	 */
+	if (mdc.content_light_level.present_flag) {
+		max_cll = mdc.content_light_level.max_content;
+		max_fall = mdc.content_light_level.max_pic_average;
+	}
+	if (frame_mdc->content_light_level.present_flag) {
+		max_cll = max_cll ?: frame_mdc->content_light_level.max_content;
+		max_fall = max_fall ?: frame_mdc->content_light_level.max_pic_average;
+	}
+	if (!dv_hdr_valid_mdcv(&mdc) && dv_hdr_valid_mdcv(frame_mdc))
+		mdc = *frame_mdc;
+	if (dv_hdr_valid_mdcv(&mdc)) {
 		max_nits = mdc.luminance[0] / 10000;
 		min_lum = mdc.luminance[1];
 	}
 	rp->max_dml = max_nits ?: (vivid && !p84 ? 4000 : 1000);
 	rp->min_dml = min_t(u32, min_lum ?: (vivid && !p84 ? 1 : 50), U16_MAX);
-	if (mdc.content_light_level.present_flag) {
-		rp->max_cll = min_t(u32, mdc.content_light_level.max_content, U16_MAX);
-		rp->max_fall = min_t(u32, mdc.content_light_level.max_pic_average, U16_MAX);
-	}
+	rp->max_cll = min_t(u32, max_cll, U16_MAX);
+	rp->max_fall = min_t(u32, max_fall, U16_MAX);
+	/* The P8.4 reshaper uses its own nominal 1000-nit HLG reference. */
 	rp->source_min_pq = p84 ? 62 :
 		dv_hdr10_l1_nits_to_pq12(min_lum ?: (vivid ? 1 : 0));
 	rp->source_max_pq = p84 ? 3079 : dv_hdr10_max_lum_to_pq12(rp->max_dml);
@@ -8321,7 +8476,6 @@ static noinline int dv_hdr_parse_dynamic_rpu(struct vframe_s *vf,
 	spin_lock_irqsave(&dv_l1_cache_lock, flags);
 	current_id = next_id;
 	md_buf_size[next_id] = *total_md_size;
-	md_buf_levels[next_id] = md_buf[next_id][ETSI_META_OFFSET - 1];
 	memset(&dv_l1_meta_slots[next_id], 0, sizeof(dv_l1_meta_slots[next_id]));
 	spin_unlock_irqrestore(&dv_l1_cache_lock, flags);
 
@@ -9563,7 +9717,6 @@ static void dv_l1_invalidate_pending_meta_for_session_locked(u32 sid)
 		    (sid == 0 || dv_l1_meta_slots[i].session == sid)) {
 			memset(&dv_l1_meta_slots[i], 0, sizeof(dv_l1_meta_slots[i]));
 			md_buf_size[i] = 0;
-			md_buf_levels[i] = 0;
 			if (i == (current_id & 1))
 				cleared_active = true;
 		}
@@ -9612,7 +9765,7 @@ static bool dv_l1_same_synth(const struct dv_l1_meta_slot *a,
 {
 	return a->is_synth && b->is_synth &&
 	       a->session == b->session && a->frame_id == b->frame_id &&
-	       a->seq == b->seq;
+	       a->seq == b->seq && a->new_blob == b->new_blob;
 }
 
 static bool dv_l1_synth_slot_valid_locked(const struct vframe_s *vf,
@@ -9805,8 +9958,10 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 	bool use_dynamic_aux = false;
 	bool can_new_hz;
 	bool route_new;
+	bool pq_use_new;
 	bool hdr_src_for_dovi5;
 	bool hlg_input;
+	bool full_range;
 	enum cp_signal_range_enum signal_range;
 	unsigned int vp_mode, yuv_range;
 	unsigned long output_flags;
@@ -9815,7 +9970,6 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 	int total_md_size = 0;
 	int total_comp_size = 0;
 	bool vp_no_ext_md = false;
-	bool sdr_boost_applied = false;
 	u32 md_size_use = 0;
 	bool el_flag = 0;
 	bool el_halfsize_flag = 1;
@@ -9877,8 +10031,6 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 		backup_md_size = 0;
 		md_buf_size[0] = 0;
 		md_buf_size[1] = 0;
-		md_buf_levels[0] = 0;
-		md_buf_levels[1] = 0;
 		last_total_md_size = 0;
 		last_total_comp_size = 0;
 		dolby_vision_clear_buf();
@@ -10007,8 +10159,6 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 
 					spin_lock_irqsave(&dv_l1_cache_lock, l1_flags);
 					md_buf_size[current_id] = total_md_size;
-					md_buf_levels[current_id] =
-						md_buf[current_id][ETSI_META_OFFSET-1];
 					memset(&dv_l1_meta_slots[current_id & 1], 0,
 					       sizeof(dv_l1_meta_slots[current_id & 1]));
 					spin_unlock_irqrestore(&dv_l1_cache_lock, l1_flags);
@@ -10387,7 +10537,9 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 	else if (src_format == FORMAT_CUVA)
 		algo_src_format = vf_is_hlg(vf) ? FORMAT_HLG : FORMAT_HDR10;
 
-	hlg_input = algo_src_format == FORMAT_HLG;
+	hlg_input = algo_src_format == FORMAT_HLG ||
+		(dynamic_input && route->transfer == 18) ||
+		(check_format == FORMAT_CUVA && vf && vf_is_hlg(vf));
 	hdr_src_for_dovi5 = algo_src_format == FORMAT_DOVI ||
 		algo_src_format == FORMAT_DOVI_LL ||
 		algo_src_format == FORMAT_HDR10 || hlg_input;
@@ -10403,15 +10555,21 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 	hdr10_l1_dst = dst_format == FORMAT_DOVI || dst_format == FORMAT_SDR ||
 		custom_hdr_dovi5;
 
-	/* Keep the backend stable while an active L1 session misses a sample. */
+	/*
+	 * PQ to native SDR uses the legacy blob, including frames from an
+	 * active L1 session. HLG needs the new blob at every destination.
+	 */
+	pq_use_new = dst_format != FORMAT_SDR || custom_sdr_dovi5;
 	route_new = can_new_hz &&
-		(hlg_input || dynamic_input || check_format == FORMAT_HDR10PLUS ||
-		 check_format == FORMAT_CUVA ||
-		 (check_format == FORMAT_HDR10 && vf && vf_is_hdr10_plus(vf)) ||
+		(hlg_input ||
+		 (pq_use_new &&
+		  (dynamic_input || check_format == FORMAT_HDR10PLUS ||
+		   check_format == FORMAT_CUVA ||
+		   (check_format == FORMAT_HDR10 && vf && vf_is_hdr10_plus(vf)) ||
+		   (check_format == FORMAT_HDR10 && hdr10_l1_dst &&
+		    dv_hdr10_l1_route_active(vf, toggle_mode == 2 && cur_cp_frame.new_blob)))) ||
 		 (dst_format == FORMAT_DOVI &&
 		  (algo_src_format == FORMAT_DOVI || algo_src_format == FORMAT_DOVI_LL)) ||
-		 (check_format == FORMAT_HDR10 && hdr10_l1_dst &&
-		  dv_hdr10_l1_route_active(vf, toggle_mode == 2 && cur_cp_frame.new_blob)) ||
 		 custom_sdr_dovi5 || custom_hdr_dovi5);
 	active = route_new || (!p_funcs_old && can_new_hz) ? p_funcs_new : p_funcs_old;
 	if (!active || !active->control_path || (hlg_input && !can_new_hz))
@@ -10428,9 +10586,9 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 	profile.new_blob = active == p_funcs_new;
 	amdv_multi_dv_mode = profile.new_blob;
 	yuv_range = READ_ONCE(force_yuv_range);
-	signal_range = (yuv_range == 0x11 ||
-			(yuv_range != 0x10 && profile.new_blob &&
-			 vf && (vf->signal_type & BIT(25)))) ?
+	full_range = yuv_range == 0x11 ||
+		(yuv_range != 0x10 && vf && (vf->signal_type & BIT(25)));
+	signal_range = full_range && (profile.new_blob || yuv_range == 0x11) ?
 		SIGNAL_RANGE_FULL : SIGNAL_RANGE_SMPTE;
 
 	spin_lock_irqsave(&dv_output_lock, output_flags);
@@ -10467,7 +10625,11 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 		keep_state_ok = dv_l1_synth_slot_valid_locked(vf, &synth_expected);
 		spin_unlock_irqrestore(&dv_l1_cache_lock, l1_flags);
 
-		if (l1_mode >= 1 && hdr10_l1_dst && keep_state_ok && total_md_size > 0) {
+		if (!vf && yuv_range != 0x10 && yuv_range != 0x11)
+			full_range = synth_expected.rpu.full_range;
+		if (l1_mode >= 1 && hdr10_l1_dst && keep_state_ok &&
+		    synth_expected.new_blob == profile.new_blob &&
+		    synth_expected.rpu.full_range == full_range && total_md_size > 0) {
 			hdr10_synth_dv = true;
 			src_bdp = 12;
 		} else {
@@ -10498,7 +10660,7 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 		int synth_next_id = 0;
 		int synth_comp_size = 0;
 		int synth_md_size = 0;
-		if (dv_hdr10_l1_parse_rpu(vf, &l1_stats, &hdr10_param,
+		if (dv_hdr10_l1_parse_rpu(vf, &l1_stats, &hdr10_param, full_range,
 					  &synth_comp_size, &synth_md_size,
 					  &synth_next_id, &synth_snap_slot.rpu,
 					  synth_snap_slot.rpu_rbsp,
@@ -10518,6 +10680,7 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 				dv_l1_last_synth_frame_id = vf->hdr10_l1_frame_id;
 				dv_l1_last_synth_seq = l1_lookup_seq;
 				dv_l1_meta_slots[slot].is_synth = true;
+				dv_l1_meta_slots[slot].new_blob = profile.new_blob;
 				dv_l1_meta_slots[slot].session = vf->hdr10_l1_session;
 				dv_l1_meta_slots[slot].frame_id = vf->hdr10_l1_frame_id;
 				dv_l1_meta_slots[slot].seq = l1_lookup_seq;
@@ -10530,9 +10693,6 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 				backup_comp_size = synth_comp_size;
 				backup_md_size = synth_md_size;
 				md_buf_size[slot] = synth_md_size;
-				md_buf_levels[slot] =
-					(synth_md_size > ETSI_META_OFFSET) ?
-					md_buf[slot][ETSI_META_OFFSET - 1] : 0;
 				last_total_md_size = synth_md_size;
 				last_total_comp_size = synth_comp_size;
 			} else {
@@ -10579,7 +10739,7 @@ int dolby_vision_parse_metadata(struct vframe_s *vf,
 		dyn_meta.source_kind = route->family == AMDV_DYN_FMT_HDR10PLUS ?
 			AMDV_META_SRC_HDR10PLUS_VS10 : route->transfer == 18 ?
 			AMDV_META_SRC_VIVID_HLG_VS10 : AMDV_META_SRC_VIVID_PQ_VS10;
-		parse_error = dv_hdr_parse_dynamic_rpu(vf, route, &dyn_meta, signal_range,
+		parse_error = dv_hdr_parse_dynamic_rpu(vf, route, &dyn_meta, full_range,
 						       &total_comp_size, &total_md_size);
 		if (!parse_error) {
 			src_format = FORMAT_DOVI;
@@ -10844,128 +11004,15 @@ setup_control_path:
 		new_dovi_setting.video_height = h << 16;
 	}
 
-	if (md_buf_size[current_id] > ETSI_META_OFFSET)
-		md_buf[current_id][ETSI_META_OFFSET-1] = md_buf_levels[current_id];
-
-	if ((xbmc_dv_vp != 0) && (xbmc_dv_vp_tm > 1) && ((src_format == FORMAT_DOVI) || (src_format == FORMAT_DOVI_LL)))
-	{
+	vp_no_ext_md = vp_mode != 0 && xbmc_dv_vp_tm > 1 &&
+		(src_format == FORMAT_DOVI || src_format == FORMAT_DOVI_LL);
+	if (vp_no_ext_md) {
 		new_dovi_setting.use_ll_flag = 0;
-		md_buf[current_id][ETSI_META_OFFSET-1] = 0x00;
 		dolby_vision_target_max[FORMAT_DOVI][FORMAT_DOVI] = 10000;
-		vp_no_ext_md = true;
 	} else if (dolby_vision_target_max[FORMAT_DOVI][FORMAT_DOVI] == 10000) {
 		dolby_vision_target_max[FORMAT_DOVI][FORMAT_DOVI] =
 			dolby_vision_default_max[FORMAT_DOVI][FORMAT_DOVI];
 	}
-
-	if (xbmc_dv_sdr_src_max_nits && (!profile.new_blob || custom_sdr_dovi5) &&
-	    vp_mode == 0 && !hlg_input &&
-	    ((src_format == FORMAT_DOVI) || (src_format == FORMAT_DOVI_LL)) &&
-	    (dst_format == FORMAT_SDR) && (total_md_size > 67)) {
-		u32 max_cll = READ_ONCE(xbmc_dv_md_level_6_max_cll);
-		u32 boost_nits;
-
-		if (!hdr10_synth_dv && !hdr10_keep_synth &&
-		    !dyn_meta.synth_active) {
-			u16 rpu_cll = dv_rpu_level6_max_cll(md_buf[current_id],
-							  total_md_size);
-
-			/* Input metadata can arrive before Kodi switches output mode. */
-			if (rpu_cll)
-				max_cll = rpu_cll;
-			else if (!max_cll && vf &&
-				 vf->prop.master_display_colour.content_light_level.present_flag)
-				max_cll = vf->prop.master_display_colour.content_light_level.max_content;
-		}
-		if (!max_cll)
-			max_cll = READ_ONCE(xbmc_dv_hdr10_max_cll);
-		boost_nits = sdr_src_boost_nits(max_cll);
-
-		if (boost_nits) {
-			u16 cap_pq = dv_hdr10_max_lum_to_pq12(boost_nits);
-			u16 src_max_pq = (md_buf[current_id][66] << 8) |
-					 md_buf[current_id][67];
-
-			if (src_max_pq > cap_pq) {
-				md_buf[current_id][66] = cap_pq >> 8;
-				md_buf[current_id][67] = cap_pq & 0xff;
-				sdr_boost_applied = true;
-			}
-		}
-	}
-
-	if (!profile.new_blob && (xbmc_dv_vp == 0) &&
-	    ((src_format == FORMAT_DOVI) || (src_format == FORMAT_DOVI_LL)) &&
-	    (is_dv_ll() || (sdr_boost_applied && (dst_format == FORMAT_SDR))) &&
-	    (total_md_size > ETSI_META_OFFSET))
-	{
-		unsigned char *md_index = md_buf[current_id] + ETSI_META_OFFSET;
-		unsigned char *md_end_index = md_buf[current_id] + total_md_size;
-		size_t remaining_input = total_md_size - ETSI_META_OFFSET;
-		u32 source_max_pq = (md_buf[current_id][66] << 8) | md_buf[current_id][67];
-		uint8_t num_levels = 0;
-		const bool in_scope = (dst_format == FORMAT_SDR);
-
-		while ((md_index < md_end_index) && (remaining_input >= 5)) {
-			size_t payload_size = be32_to_cpup((__be32 *)md_index);
-			size_t level_size;
-			uint8_t level = md_index[4];
-
-			if (payload_size > remaining_input - 5) {
-				pr_err("source_meta_dtm - invalid metadata: Level size exceeds remaining input\n");
-				break;
-			}
-			level_size = payload_size + 5;
-
-			if ((level == 1) && (level_size >= 9)) {
-				u32 min_pq = (md_index[5] << 8) | md_index[6];
-				u32 max_pq = (md_index[7] << 8) | md_index[8];
-
-				if (!in_scope || (source_max_pq > 3079) ||
-				    (max_pq > source_max_pq)) {
-					if (min_pq < 17) {
-						md_index[5] = 0x00;
-						md_index[6] = 0x11;
-					}
-					num_levels++;
-				}
-			} else if ((level >= 1) && !in_scope) {
-				num_levels++;
-			}
-
-			md_index += level_size;
-			remaining_input -= level_size;
-		}
-		md_buf[current_id][ETSI_META_OFFSET-1] = num_levels;
-	}
-
-	/*
-	 * Preserve source L5 for dovi5 LLDV and custom SDR/HDR. SC2 Core 1
-	 * lacks hardware AOI masking, so dovi5.ko uses L5 to clamp positive
-	 * trim_offset and keep letterbox bars black. Rewriting md_buf in place
-	 * can also corrupt held-frame and TV-led metadata.
-	 */
-
-	if ((debug_dolby & 4) && dump_enable)
-	{
-		xbmc_dv_md_source_max_pq = dv_source_pq(66);
-		xbmc_dv_md_source_min_pq = dv_source_pq(64);
-		pr_dolby_dbg("Before control_path - Source Max[%u], Source Min[%u]\n", xbmc_dv_md_source_max_pq, xbmc_dv_md_source_min_pq);
-	}
-
-	if ((debug_dolby & 4) && dump_enable)
-	{
-		u16 vsvdb_max = 0;
-		u16 vsvdb_min = 0;
-		extract_dolby_vsvdb_source_lum(&vsvdb_min, &vsvdb_max);
-		pr_dolby_dbg("Before control_path - VSVDB Max[%u], VSVDB Min[%u]\n", vsvdb_max, vsvdb_min);
-	}
-
-	if ((debug_dolby & 4) && dump_enable)
-		dump_buffer("DOLBY: Before control path - VSVDB Table", new_dovi_setting.vsvdb_tbl, new_dovi_setting.vsvdb_len);
-
-	if ((debug_dolby & 4) && dump_enable)
-		dump_buffer("DOLBY: Before control_path - RPU md_buf[current_id] array", md_buf[current_id], total_md_size);
 
 	md_size_use = (vp_no_ext_md && total_md_size >= ETSI_META_OFFSET) ?
 		ETSI_META_OFFSET : total_md_size;
@@ -10977,7 +11024,8 @@ setup_control_path:
 
 		used_synth_md = true;
 		spin_lock_irqsave(&dv_l1_cache_lock, l1_flags);
-		snap_ok = dv_l1_snapshot_synth_locked(vf, &synth_expected,
+		snap_ok = synth_expected.new_blob == profile.new_blob &&
+			dv_l1_snapshot_synth_locked(vf, &synth_expected,
 						    total_comp_size, md_size_use,
 						    &synth_snap_slot);
 		spin_unlock_irqrestore(&dv_l1_cache_lock, l1_flags);
@@ -10990,10 +11038,71 @@ setup_control_path:
 			goto retry_static_hdr10;
 		}
 	}
+
+	if (use_md_buf && md_size_use >= 68 && md_size_use <= MD_BUF_SIZE &&
+	    (src_format == FORMAT_DOVI || src_format == FORMAT_DOVI_LL)) {
+		bool sdr = dst_format == FORMAT_SDR;
+		bool legacy_ll = !profile.new_blob && vp_mode == 0 &&
+			is_dv_ll() && md_size_use > ETSI_META_OFFSET;
+		u16 cap_pq = 0;
+
+		if (sdr && vp_mode == 0 && !hlg_input &&
+		    READ_ONCE(xbmc_dv_sdr_src_max_nits) &&
+		    (!profile.new_blob || custom_sdr_dovi5)) {
+			u32 max_cll = dv_sdr_boost_max_cll(use_md_buf, md_size_use, vf,
+					used_synth_md || dyn_meta.synth_active);
+			u32 nits = sdr_src_boost_nits(max_cll);
+
+			if (nits)
+				cap_pq = dv_hdr10_max_lum_to_pq12(nits);
+		}
+
+		if (vp_no_ext_md && md_size_use == ETSI_META_OFFSET) {
+			memcpy(sdr_boost_md_buf, use_md_buf, md_size_use);
+			sdr_boost_md_buf[ETSI_META_OFFSET - 1] = 0;
+			use_md_buf = sdr_boost_md_buf;
+		} else if (cap_pq || legacy_ll) {
+			bool use_scratch;
+
+			memcpy(sdr_boost_md_buf, use_md_buf, md_size_use);
+			/* dovi5 keeps source L5 for active-area masking on SC2. */
+			if (profile.new_blob)
+				use_scratch = dv_sdr_boost_new_md(sdr_boost_md_buf,
+								md_size_use, cap_pq);
+			else
+				use_scratch = dv_sdr_boost_old_md(sdr_boost_md_buf,
+								md_size_use, cap_pq,
+								legacy_ll, sdr);
+			if (use_scratch)
+				use_md_buf = sdr_boost_md_buf;
+		}
+	}
+
+	if ((debug_dolby & 4) && dump_enable) {
+		u16 vsvdb_max = 0;
+		u16 vsvdb_min = 0;
+
+		xbmc_dv_md_source_max_pq = md_size_use >= 68 ?
+			get_unaligned_be16(use_md_buf + 66) : 0;
+		xbmc_dv_md_source_min_pq = md_size_use >= 68 ?
+			get_unaligned_be16(use_md_buf + 64) : 0;
+		pr_dolby_dbg("Before control_path - Source Max[%u], Source Min[%u]\n",
+			     xbmc_dv_md_source_max_pq, xbmc_dv_md_source_min_pq);
+		extract_dolby_vsvdb_source_lum(&vsvdb_min, &vsvdb_max);
+		pr_dolby_dbg("Before control_path - VSVDB Max[%u], VSVDB Min[%u]\n",
+			     vsvdb_max, vsvdb_min);
+		dump_buffer("DOLBY: Before control path - VSVDB Table",
+			    new_dovi_setting.vsvdb_tbl, new_dovi_setting.vsvdb_len);
+		dump_buffer("DOLBY: Before control path - RPU metadata", use_md_buf, md_size_use);
+	}
 	ycc_parse_epoch = dv_std_ycc_source_epoch();
 
 	{
 		struct hdr10_parameter hdr10_param_use = hdr10_param;
+		enum cp_signal_range_enum signal_range_use = signal_range;
+
+		if (used_synth_md || dyn_meta.synth_active)
+			signal_range_use = full_range ? SIGNAL_RANGE_FULL : SIGNAL_RANGE_SMPTE;
 
 		if (xbmc_dv_sdr_src_max_nits && vp_mode == 0 &&
 		    dst_format == FORMAT_SDR && algo_src_format == FORMAT_HDR10 &&
@@ -11027,7 +11136,7 @@ setup_control_path:
 		flag = dv_stb_submit_control_path(&profile,
 				use_comp_buf, algo_src_format == FORMAT_DOVI ? total_comp_size : 0,
 				use_md_buf, algo_src_format == FORMAT_DOVI ? md_size_use : 0,
-				pri_mode, src_bdp, signal_range, graphic_min, graphic_max,
+				pri_mode, src_bdp, signal_range_use, graphic_min, graphic_max,
 				dolby_vision_target_max[dv_target_lum_row(src_format)]
 						       [dv_target_lum_col(dst_format)],
 				(!el_flag && !mel_flag) ||

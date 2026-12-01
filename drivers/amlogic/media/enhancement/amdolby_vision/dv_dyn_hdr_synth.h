@@ -263,62 +263,62 @@ enum dv_hdr10plus_peak_source {
 	DV_HDR10PLUS_HISTOGRAM,
 	DV_HDR10PLUS_HISTOGRAM_99,
 	DV_HDR10PLUS_MAXSCL,
-	DV_HDR10PLUS_MAXSCL_TARGET,
+	DV_HDR10PLUS_MAXSCL_LUMINANCE,
 	DV_HDR10PLUS_HISTOGRAM_PLUS,
 };
 
 static inline void dv_hdr10plus_set_l1(const struct dv_hdr10plus_metadata *m,
 				       u8 source, struct dv_hdr10_l1_rpu_params *p)
 {
-	u32 hist_max = 0, hist99 = 0, index99 = 0, maxscl = 0;
-	u32 i, peak;
+	static const u8 bins[] = { 0, 3, 4, 5, 6, 7, 8 };
+	static const u16 weights[] = { 2400, 4900, 5000, 4000, 2000, 998, 498 };
+	u32 count = m->num_distribution_maxrgb_percentiles;
+	u32 i, peak = 0;
+	u16 avg_pq, src_max;
 
-	for (i = 0; i < 3; i++)
-		if (m->maxscl[i] > maxscl)
-			maxscl = m->maxscl[i];
-	for (i = 0; i < m->num_distribution_maxrgb_percentiles; i++) {
-		u32 value = m->distribution_values[i];
-		u32 index = m->distribution_index[i];
-
-		if (value > hist_max)
-			hist_max = value;
-		if (index <= 99 && index >= index99) {
-			index99 = index;
-			hist99 = value;
-		}
-	}
-
-	/* ST 2094-40 MaxRGB is in 0.1-nit steps; the target is in whole nits. */
+	/* Convert ST 2094-40 MaxRGB from 0.1-nit to 0.0001-nit units. */
 	switch (source) {
 	case DV_HDR10PLUS_HISTOGRAM:
-		peak = hist_max * 1000;
+	case DV_HDR10PLUS_HISTOGRAM_PLUS:
+		for (i = 0; i < count; i++)
+			if (m->distribution_values[i] > peak)
+				peak = m->distribution_values[i];
+		peak *= 1000;
 		break;
 	case DV_HDR10PLUS_HISTOGRAM_99:
-		peak = hist99 * 1000;
+		if (count)
+			peak = m->distribution_values[count - 1] * 1000;
 		break;
 	case DV_HDR10PLUS_MAXSCL:
-		peak = maxscl * 1000;
+		for (i = 0; i < 3; i++)
+			if (m->maxscl[i] > peak)
+				peak = m->maxscl[i];
+		peak *= 1000;
 		break;
-	case DV_HDR10PLUS_MAXSCL_TARGET:
-		peak = m->targeted_system_display_maximum_luminance;
-		if (peak > 10000)
-			peak = 10000;
-		peak *= 10000;
-		if (peak < maxscl * 1000)
-			peak = maxscl * 1000;
-		break;
-	default:
-		peak = (hist99 > maxscl ? hist99 : maxscl) * 1000;
+	case DV_HDR10PLUS_MAXSCL_LUMINANCE:
+		peak = (2627ULL * m->maxscl[0] + 6780ULL * m->maxscl[1] +
+			593ULL * m->maxscl[2] + 5ULL) / 10ULL;
 		break;
 	}
 
-	p->min_pq = p->source_min_pq;
-	p->max_pq = peak ? dv_hdr10_l1_nits_to_pq12(peak) : p->source_max_pq;
-	if (p->max_pq < 2081)
-		p->max_pq = 2081;
-	p->avg_pq = dv_l1_clamp_u16(
-		dv_hdr10_l1_nits_to_pq12(m->average_maxrgb * 1000),
-		819, p->max_pq - 1);
+	src_max = p->source_max_pq < 2081 ? 3079 :
+		  dv_l1_clamp_u16(p->source_max_pq, 2081, 4095);
+	p->source_max_pq = src_max;
+	p->max_pq = dv_l1_clamp_u16(peak ? dv_hdr10_l1_nits_to_pq12(peak) :
+				    src_max, 2081, src_max);
+	if (source == DV_HDR10PLUS_HISTOGRAM_PLUS && count == 9 &&
+	    m->distribution_index[1] == 5 && m->distribution_index[2] == 10) {
+		u32 weighted_pq = 10000;
+
+		for (i = 0; i < sizeof(bins); i++)
+			weighted_pq += weights[i] * dv_hdr10_l1_nits_to_pq12(
+				m->distribution_values[bins[i]] * 1000);
+		avg_pq = weighted_pq / 20000;
+	} else {
+		avg_pq = dv_hdr10_l1_nits_to_pq12(m->average_maxrgb * 1000);
+	}
+	p->avg_pq = dv_l1_clamp_u16(avg_pq, 819, p->max_pq - 1);
+	p->min_pq = dv_l1_clamp_u16(p->source_min_pq, 0, p->avg_pq);
 	dv_hdr10_l1_normalize_rpu_params(p);
 }
 
