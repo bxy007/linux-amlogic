@@ -105,6 +105,7 @@
 #define VFRAME_FLAG_DI_PW_N_EXT			0x400000
 #define VFRAME_FLAG_HF				0x800000 /*HF*/
 #define VFRAME_FLAG_AV1_AUX			0x1000000
+#define VFRAME_FLAG_PTS_VALID			0x2000000
 #define VFRAME_FLAG_DROP_FRAME		0x80000000
 
 /* need check folllowing bits when toggle frame, to trigger property change */

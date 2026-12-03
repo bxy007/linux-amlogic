@@ -2004,7 +2004,7 @@ static int vidioc_dqbuf(struct file *file, void *priv, struct v4l2_buffer *p)
 	fput(file_vf);
 	mutex_unlock(&dev->mutex_input);
 
-	if (vf->pts_us64) {
+	if ((vf->flag & VFRAME_FLAG_PTS_VALID) || vf->pts_us64) {
 		dev->first_frame = 1;
 		pts_us64 = vf->pts_us64;
 	} else if (dev->first_frame == 0) {
@@ -2020,7 +2020,8 @@ static int vidioc_dqbuf(struct file *file, void *priv, struct v4l2_buffer *p)
 		vf->pts = pts_tmp;
 	}
 	/*workrun for decoder i pts err, if decoder fix it, this should remove*/
-	if ((!(vf->flag & VFRAME_FLAG_DOUBLE_FRAM))
+	if (!(vf->flag & VFRAME_FLAG_DOUBLE_FRAM)
+	    && (vf->pts_us64 || !(vf->flag & VFRAME_FLAG_PTS_VALID))
 	    && (vf->type & VIDTYPE_DI_PW || vf->type & VIDTYPE_INTERLACE)
 	    && (vf->pts_us64 == dev->last_pts_us64)) {
 		dprintk(dev, 1, "pts same\n");
