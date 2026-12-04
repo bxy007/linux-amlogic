@@ -67,6 +67,9 @@ enum amdv_hdr_target {
 	AMDV_TARGET_SDR10     = 3,
 	AMDV_TARGET_SDR8      = 4,
 	AMDV_TARGET_ORIGINAL  = 5,
+	/* pending_vs10_mode only: a managed route is waiting for resolution. */
+	AMDV_TARGET_UNRESOLVED = 254,
+	/* No pending route in pending_vs10_mode, no route in the other modes. */
 	AMDV_TARGET_PENDING   = 255,
 };
 
