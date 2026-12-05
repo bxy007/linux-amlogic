@@ -959,6 +959,22 @@ static u32 last_frame_count;
 static u32 frame_count;
 static u32 new_frame_count;
 static u32 first_frame_toggled;
+
+enum pvr_frame_class {
+	PVR_FRAME_NONE,
+	PVR_FRAME_NORMAL,
+	PVR_FRAME_DI_PW,
+	PVR_FRAME_DI_POST,
+	PVR_FRAME_OTHER,
+};
+
+static DEFINE_SPINLOCK(pvr_keep_state_lock);
+static struct pvr_keep_snapshot {
+	enum pvr_frame_class frame_class;
+	bool local;
+	bool keep_ok;
+	bool first_frame;
+} pvr_keep_state;
 static u32 toggle_count;
 static u32 last_frame_time;
 static u32 timer_count;
@@ -4684,6 +4700,51 @@ static int ai_pq_debug;
 static int ai_pq_value = -1;
 static int ai_pq_policy = 1;
 
+/* Only VSYNC and provider teardown may classify the current frame. */
+static enum pvr_frame_class pvr_classify_frame(struct vframe_s *vf)
+{
+	bool primary;
+
+	if (!vf)
+		return PVR_FRAME_NONE;
+
+	primary = vd_layer[0].dispbuf_mapping == &cur_dispbuf &&
+		  vd_layer[1].dispbuf_mapping != &cur_dispbuf &&
+		  !vf->process_fun && !vd_layer[0].switch_vf;
+	if (primary && (vf->type & VIDTYPE_DI_PW) &&
+	    (vf->flag & VFRAME_FLAG_DI_PW_VFM) &&
+	    (!(vf->flag & VFRAME_FLAG_DOUBLE_FRAM) || vf->vf_ext))
+		return PVR_FRAME_DI_PW;
+	if (IS_DI_PROCESSED(vf->type))
+		return PVR_FRAME_DI_POST;
+	if (primary && !(vf->type & VIDTYPE_MVC) && vf != &hist_test_vf)
+		return PVR_FRAME_NORMAL;
+	return PVR_FRAME_OTHER;
+}
+
+static void pvr_snapshot_frame(bool unregistering, bool keep_ok)
+{
+	struct vframe_s *vf = cur_dispbuf;
+	unsigned long flags;
+
+	spin_lock_irqsave(&pvr_keep_state_lock, flags);
+	pvr_keep_state.frame_class = pvr_classify_frame(vf);
+	pvr_keep_state.local = vf == &vf_local;
+	pvr_keep_state.first_frame = !unregistering && READ_ONCE(first_frame_toggled);
+	if (unregistering || !pvr_keep_state.local)
+		pvr_keep_state.keep_ok = keep_ok && pvr_keep_state.local;
+	spin_unlock_irqrestore(&pvr_keep_state_lock, flags);
+}
+
+static void pvr_clear_keep_ok(void)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&pvr_keep_state_lock, flags);
+	pvr_keep_state.keep_ok = false;
+	spin_unlock_irqrestore(&pvr_keep_state_lock, flags);
+}
+
 #ifdef FIQ_VSYNC
 void vsync_fisr_in(void)
 #else
@@ -4697,6 +4758,7 @@ static irqreturn_t vsync_isr_in(int irq, void *dev_id)
 	s32 vout_type;
 	struct vframe_s *vf;
 	bool show_nosync = false;
+	bool unreg_skipped = false;
 	unsigned int dovi_drop_budget = 10;
 	int toggle_cnt;
 #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
@@ -5158,8 +5220,10 @@ static irqreturn_t vsync_isr_in(int irq, void *dev_id)
 			video_frame_repeat_count++;
 	}
 
-	if (atomic_read(&video_unreg_flag))
+	if (atomic_read(&video_unreg_flag)) {
+		unreg_skipped = true;
 		goto exit;
+	}
 
 	if ((recycle_cnt[0] > 0) && (cur_dispbuf != &vf_local)) {
 		for (i = 0; i < recycle_cnt[0]; i++) {
@@ -6690,6 +6754,8 @@ exit:
 	vd_clip_setting(1, &vd_layer[1].clip_setting);
 
 	vpp_blend_update(vinfo);
+	if (!unreg_skipped && !atomic_read(&video_unreg_flag))
+		pvr_snapshot_frame(false, false);
 
 	if (gvideo_recv[0])
 		gvideo_recv[0]->func->late_proc(gvideo_recv[0]);
@@ -7075,6 +7141,7 @@ static void video_vf_unreg_provider(void)
 		try_free_keep_video(1);
 	}
 
+	pvr_snapshot_frame(true, keeped > 0);
 	atomic_dec(&video_unreg_flag);
 	pr_debug("VD1 AFBC 0x%x.\n", READ_VCBUS_REG(AFBC_ENABLE));
 	enable_video_discontinue_report = 1;
@@ -7987,6 +8054,7 @@ int _video_set_disable(u32 val)
 			try_free_keep_videopip(0);
 		else if (layer->keep_frame_id == 0)
 			try_free_keep_video(0);
+		pvr_clear_keep_ok();
 	} else {
 		if (layer->dispbuf &&
 		    !is_local_vf(layer->dispbuf)) {
@@ -11002,6 +11070,28 @@ static ssize_t video_layer1_state_show(struct class *cla,
 	return sprintf(buf, "%d\n", vd_layer[0].enabled);
 }
 
+static ssize_t pvr_keep_state_show(struct class *cla,
+				  struct class_attribute *attr, char *buf)
+{
+	static const char * const classes[] = {
+		[PVR_FRAME_NONE] = "none",
+		[PVR_FRAME_NORMAL] = "normal",
+		[PVR_FRAME_DI_PW] = "di_pw",
+		[PVR_FRAME_DI_POST] = "di_post",
+		[PVR_FRAME_OTHER] = "other",
+	};
+	struct pvr_keep_snapshot snapshot;
+	unsigned long flags;
+
+	spin_lock_irqsave(&pvr_keep_state_lock, flags);
+	snapshot = pvr_keep_state;
+	spin_unlock_irqrestore(&pvr_keep_state_lock, flags);
+
+	return sprintf(buf, "class=%s local=%d keep_ok=%d first_frame=%d\n",
+		       classes[snapshot.frame_class], snapshot.local,
+		       snapshot.keep_ok, snapshot.first_frame);
+}
+
 void set_video_angle(u32 s_value)
 {
 	struct disp_info_s *layer = &glayer_info[0];
@@ -11098,6 +11188,7 @@ static ssize_t video_free_keep_buffer_store(struct class *cla,
 			try_free_keep_videopip(1);
 		else if (vd_layer[0].keep_frame_id == 0)
 			try_free_keep_video(1);
+		pvr_clear_keep_ok();
 	}
 	return count;
 }
@@ -12885,6 +12976,7 @@ static struct class_attribute amvideo_class_attrs[] = {
 	__ATTR_RO(vframe_ready_cnt),
 	__ATTR_RO(underflow_count),
 	__ATTR_RO(video_layer1_state),
+	__ATTR_RO(pvr_keep_state),
 	__ATTR_RO(pic_mode_info),
 	__ATTR_RO(src_fmt),
 	__ATTR_RO(cur_aipq_sp),
