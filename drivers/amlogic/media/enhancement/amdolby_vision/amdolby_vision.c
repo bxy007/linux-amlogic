@@ -1251,29 +1251,7 @@ module_param(xbmc_meta_level_5_subs_st, bool, 0664);
 MODULE_PARM_DESC(xbmc_meta_level_5_subs_st, "\n xbmc_meta_level_5_subs_st\n");
 
 static bool dolby_vision_xbmc_osd = false;
-static bool xbmc_osd_reapply_pending;
-
-static int dolby_vision_xbmc_osd_set(const char *val, const struct kernel_param *kp)
-{
-	bool prev = dolby_vision_xbmc_osd;
-	int ret = param_set_bool(val, kp);
-
-	if (ret)
-		return ret;
-
-	if (dolby_vision_xbmc_osd != prev) {
-		xbmc_osd_reapply_pending = true;
-		dolby_vision_flags |= FLAG_TOGGLE_FRAME;
-	}
-
-	return 0;
-}
-
-static const struct kernel_param_ops dolby_vision_xbmc_osd_ops = {
-	.set = dolby_vision_xbmc_osd_set,
-	.get = param_get_bool,
-};
-module_param_cb(dolby_vision_xbmc_osd, &dolby_vision_xbmc_osd_ops, &dolby_vision_xbmc_osd, 0664);
+module_param(dolby_vision_xbmc_osd, bool, 0664);
 MODULE_PARM_DESC(dolby_vision_xbmc_osd, "\n dolby_vision_xbmc_osd\n");
 
 static bool dolby_vision_subtitles = false;
@@ -1431,6 +1409,8 @@ static u32 vsync_count;
 #define MAX_TRANSITION_DELAY 5
 #define MIN_TRANSITION_DELAY 2
 #define MAX_CORE3_MD_SIZE 128 /* 512 byte */
+#define DV_CORE3_MD_MAX_WORDS 204U
+#define DV_CORE3_META_BYTES (1 + 4 * (DV_CORE3_MD_MAX_WORDS - 1))
 
 static bool is_osd_off;
 static bool force_reset_core2;
@@ -2172,6 +2152,16 @@ static const struct dv_hdr_policy *dv_hdr_policy_for_frame(const struct vframe_s
 	return vf ? dv_hdr_policy_for_session(vf->hdr_session_cookie, vf->hdr_session_epoch) : NULL;
 }
 
+static bool dv_hdr_picture_stale_locked(u32 cookie, u32 epoch)
+{
+	return cookie &&
+		((cookie == dv_hdr_invalid_cookie &&
+		  (!dv_hdr_min_frame_epoch || epoch < dv_hdr_min_frame_epoch)) ||
+		 ((cookie == dv_hdr_staged.config.session_cookie ||
+		   cookie == dv_hdr_displayed.config.session_cookie) &&
+		  !dv_hdr_policy_for_session(cookie, epoch)));
+}
+
 static bool dv_hdr_frame_stale(const struct vframe_s *vf)
 {
 	unsigned long flags;
@@ -2180,11 +2170,7 @@ static bool dv_hdr_frame_stale(const struct vframe_s *vf)
 	if (!vf || !vf->hdr_session_cookie)
 		return false;
 	spin_lock_irqsave(&dv_hdr_lock, flags);
-	stale = (vf->hdr_session_cookie == dv_hdr_invalid_cookie &&
-		 (!dv_hdr_min_frame_epoch || vf->hdr_session_epoch < dv_hdr_min_frame_epoch)) ||
-		((vf->hdr_session_cookie == dv_hdr_staged.config.session_cookie ||
-		  vf->hdr_session_cookie == dv_hdr_displayed.config.session_cookie) &&
-		 !dv_hdr_policy_for_frame(vf));
+	stale = dv_hdr_picture_stale_locked(vf->hdr_session_cookie, vf->hdr_session_epoch);
 	spin_unlock_irqrestore(&dv_hdr_lock, flags);
 	return stale;
 }
@@ -4643,6 +4629,14 @@ static struct dv_color_profile_req dv_cp_req = {
 };
 static struct dv_color_profile_cache dv_cp_cache;
 static u32 dv_cp_gen;
+
+struct dv_l5_picture {
+	const struct vframe_s *vf;
+	u64 frame_id;
+	u32 cookie, epoch;
+	u16 width, height;
+};
+
 /* Published with the corresponding algorithm result. A sysfs write between
  * parse, Core3 submission and HDMI signalling belongs to the next parse. */
 struct dv_cp_frame {
@@ -4655,6 +4649,8 @@ struct dv_cp_frame {
 	bool new_blob;
 	bool bl_reshape;
 	struct dv_hdr_route hdr_route;
+	struct dv_l5_picture l5_picture;
+	struct amdv_l5_state_snapshot l5_source;
 	bool sdr;
 	bool hdr;
 	bool l11_valid;
@@ -4670,6 +4666,33 @@ static bool last_post_mtx_valid;
 static bool last_post_mtx_route;
 static u32 last_written_dm3[26];
 static bool last_written_dm3_valid;
+static u32 last_md3[256];
+
+static void dv_core3_submit_metadata(const u32 *words, u32 count, int width, int height,
+				      bool scramble, bool reset);
+
+static void dv_core3_metadata_begin(void)
+{
+	VSYNC_WR_DV_REG(DOLBY_CORE3_REG_START + 5, 7);
+	VSYNC_WR_DV_REG(DOLBY_CORE3_REG_START + 4, 4);
+	VSYNC_WR_DV_REG(DOLBY_CORE3_REG_START + 4, 2);
+	VSYNC_WR_DV_REG(DOLBY_CORE3_REG_START + 2, 1);
+}
+
+static void dv_core3_write_metadata(const u32 *words, u32 count, u32 limit,
+				    bool force)
+{
+	u32 i;
+
+	for (i = 0; i < limit; i++) {
+		u32 value = i < count ? words[i] : 0;
+
+		if (force || value != last_md3[i]) {
+			VSYNC_WR_DV_REG(DOLBY_CORE3_REG_START + 0x24 + i, value);
+			last_md3[i] = value;
+		}
+	}
+}
 
 static void dv_cp_snapshot_req(struct dv_color_profile_req *out, u32 *gen_out)
 {
@@ -4879,7 +4902,7 @@ bool is_core3_mute_reg(int index)
 static bool dolby_core3_set
   (u32 md_count,
    u32 *p_core3_dm_regs,
-   u32 *p_core3_md_regs,
+   const u32 *p_core3_md_regs,
    int hsize,
    int vsize,
    int scramble_en,
@@ -4904,7 +4927,6 @@ static bool dolby_core3_set
   bool dv_ll_only;
   const u32 *post_mtx_regs;
   u32 output_dm[26];
-  static u32 last_md3[256];
 
   if (new_dovi_setting.diagnostic_enable || new_dovi_setting.dovi_ll_enable)
     diag_enable = 1;
@@ -5044,10 +5066,7 @@ static bool dolby_core3_set
   else
     VSYNC_WR_DV_REG(DOLBY_CORE3_SWAP_CTRL6, 0x10000000);  /* swap UV */
 
-  VSYNC_WR_DV_REG(DOLBY_CORE3_REG_START + 5, 7);
-  VSYNC_WR_DV_REG(DOLBY_CORE3_REG_START + 4, 4);
-  VSYNC_WR_DV_REG(DOLBY_CORE3_REG_START + 4, 2);
-  VSYNC_WR_DV_REG(DOLBY_CORE3_REG_START + 2, 1);
+  dv_core3_metadata_begin();
 
   /* Control Register, address 0x04 2:0 RW */
   /* Output_operating mode*/
@@ -5100,29 +5119,7 @@ static bool dolby_core3_set
   last_written_dm3_valid = true;
 
   /* from addr 0x24 to 0xA4 [padded size] or 0xF0 [max size] - RPU Metadata - only done for IPT Tunnel */
-  if (scramble_en) {
-    if (md_count > 204) {
-      pr_dolby_error("core3 metadata size %d > 204 !\n", md_count);
-    } else {
-      for (i = 0; i < md_count; i++) {
-        u32 v = p_core3_md_regs[i];
-#ifdef FORCE_HDMI_META
-        if (i == 20 && p_core3_md_regs[i] == 0x5140a3e)
-          v = (p_core3_md_regs[i] & 0xffffff00) | 0x80;
-#endif
-        if (!dv_core3_md_dedup || reset || v != last_md3[i]) {
-          VSYNC_WR_DV_REG(DOLBY_CORE3_REG_START + 0x24 + i, v);
-          last_md3[i] = v;
-        }
-      }
-      for (; i < (MAX_CORE3_MD_SIZE + 1); i++) {
-        if (!dv_core3_md_dedup || reset || last_md3[i] != 0) {
-          VSYNC_WR_DV_REG(DOLBY_CORE3_REG_START + 0x24 + i, 0);
-          last_md3[i] = 0;
-        }
-      }
-    }
-  }
+  dv_core3_submit_metadata(p_core3_md_regs, md_count, hsize, vsize, scramble_en, reset);
 
   /* core3 metadata program done */
 
@@ -5271,37 +5268,408 @@ static inline int prepare_dv_meta
 
 #define CORE_META_LENGTH 512
 
-static inline size_t reverse_dv_meta(
-  unsigned char *metadata,
-  const struct md_reg_ipcore3 *in)
+static size_t dv_unpack_core3_meta(u8 *metadata, size_t capacity, const u32 *words, u32 count)
 {
-  size_t byte_size, dw_needed, i;
+	size_t byte_size, i;
 
-  if (!metadata || !in)
-    return 0;
+	if (!count)
+		return 0;
+	/* The first word carries one payload byte; later words carry four. */
+	byte_size = (words[0] & 0xffff00) >> 8;
+	if (!byte_size || byte_size > capacity ||
+	    1 + (byte_size - 1 + 3) / 4 > count)
+		return 0;
 
-  /* The first word carries one payload byte; later words carry four. */
-  byte_size = (in->raw_metadata[0] & 0xffff00) >> 8;
-  if (!byte_size || byte_size > CORE_META_LENGTH) {
-    pr_err("reverse_dv_meta: Invalid metadata byte size\n");
-    return 0;
-  }
-  dw_needed = 1 + (byte_size - 1 + 3) / 4;
+	metadata[0] = words[0] & 0xff;
+	for (i = 1; i < byte_size; i++)
+		metadata[i] = words[1 + (i - 1) / 4] >> (((i - 1) % 4) * 8);
+	return byte_size;
+}
 
-  if (in->size > ARRAY_SIZE(in->raw_metadata) || dw_needed > in->size) {
-    pr_err("reverse_dv_meta: Metadata size exceeds buffer limits\n");
-    return 0;
-  }
+static size_t reverse_dv_meta(u8 *metadata, const struct md_reg_ipcore3 *in)
+{
+	size_t size = 0;
 
-  metadata[0] = in->raw_metadata[0] & 0xff;
-  for (i = 1; i < byte_size; i++)
-    metadata[i] = in->raw_metadata[1 + (i - 1) / 4] >>
-      (((i - 1) % 4) * 8);
-
-  return byte_size;
+	if (metadata && in && in->size <= ARRAY_SIZE(in->raw_metadata))
+		size = dv_unpack_core3_meta(metadata, CORE_META_LENGTH, in->raw_metadata, in->size);
+	if (!size)
+		pr_err("reverse_dv_meta: Invalid metadata size\n");
+	return size;
 }
 
 #define ETSI_META_OFFSET 71
+#define DV_L5_BYTES 8
+
+struct dv_l5_core3_cache {
+	struct dv_l5_picture picture;
+	struct dv_hdr_route route;
+	struct amdv_l5_state_snapshot state;
+	size_t size, offset;
+	u8 payload[DV_CORE3_META_BYTES];
+	u8 unmasked[DV_L5_BYTES];
+	bool allow_l5;
+	bool scene_queued;
+};
+
+/* Accessed with dv_output_lock -> dv_l1_cache_lock held. */
+static struct dv_l5_core3_cache dv_l5_core3;
+static struct md_reg_ipcore3 dv_l5_packed_md;
+static struct dv_l5_picture dv_l5_displayed;
+static u32 dv_l5_sample_seq, dv_l5_display_seq, dv_l5_display_generation;
+/* Set by the unmanaged handoff under dv_output_lock. */
+static struct dv_l5_picture dv_l5_bypass_fallback;
+
+static size_t dv_l5_offset(const u8 *payload, size_t size)
+{
+	size_t cursor = ETSI_META_OFFSET, offset = 0;
+	u8 count;
+
+	if (!payload || size < ETSI_META_OFFSET)
+		return 0;
+	for (count = payload[ETSI_META_OFFSET - 1]; count; count--) {
+		u32 len;
+
+		if (size - cursor < 5)
+			return 0;
+		len = get_unaligned_be32(payload + cursor);
+		if (len > size - cursor - 5)
+			return 0;
+		if (payload[cursor + 4] == 5) {
+			if (offset || len != DV_L5_BYTES)
+				return 0;
+			offset = cursor + 5;
+		}
+		cursor += 5 + len;
+	}
+	return cursor == size ? offset : 0;
+}
+
+static void dv_l5_read_edges(const u8 *payload, u16 edges[4])
+{
+	int i;
+
+	for (i = 0; i < 4; i++)
+		edges[i] = get_unaligned_be16(payload + 2 * i);
+}
+
+static struct dv_l5_picture dv_l5_picture_from_vf(const struct vframe_s *vf)
+{
+	struct dv_l5_picture picture = {};
+
+	if (vf && !vf->frame_dirty &&
+	    !(vf->flag & (VFRAME_FLAG_DROP_FRAME | VFRAME_FLAG_FAKE_FRAME))) {
+		bool compressed = vf->type & VIDTYPE_COMPRESS;
+
+		picture.vf = vf;
+		picture.frame_id = vf->hdr_frame_id;
+		picture.cookie = vf->hdr_session_cookie;
+		picture.epoch = vf->hdr_session_epoch;
+		picture.width = min_t(u32, compressed ? vf->compWidth : vf->width, U16_MAX);
+		picture.height = min_t(u32, compressed ? vf->compHeight : vf->height, U16_MAX);
+	}
+	return picture;
+}
+
+static bool dv_l5_same_picture(const struct dv_l5_picture *a,
+			       const struct dv_l5_picture *b)
+{
+	return a->vf == b->vf && a->frame_id == b->frame_id &&
+		a->cookie == b->cookie && a->epoch == b->epoch;
+}
+
+static u8 dv_l5_origin(bool dv_output, bool native_dv, bool hdr10_synth,
+			u8 dynamic_synth, bool fallback)
+{
+	if (fallback)
+		return AMDV_L5_ORIGIN_FALLBACK;
+	if (dv_output) {
+		if (hdr10_synth)
+			return AMDV_L5_ORIGIN_SYNTH_HDR10;
+		switch (dynamic_synth) {
+		case AMDV_META_SRC_HDR10PLUS_VS10:
+			return AMDV_L5_ORIGIN_SYNTH_HDR10PLUS;
+		case AMDV_META_SRC_VIVID_PQ_VS10:
+			return AMDV_L5_ORIGIN_SYNTH_VIVID_PQ;
+		case AMDV_META_SRC_VIVID_HLG_VS10:
+			return AMDV_L5_ORIGIN_SYNTH_VIVID_HLG;
+		}
+		if (native_dv)
+			return AMDV_L5_ORIGIN_NATIVE_DV;
+	}
+	return AMDV_L5_ORIGIN_LEGACY_VS10;
+}
+
+static bool dv_l5_eligible(u8 origin)
+{
+	return origin >= AMDV_L5_ORIGIN_NATIVE_DV && origin <= AMDV_L5_ORIGIN_SYNTH_VIVID_HLG;
+}
+
+static void dv_l5_set_source(struct dv_cp_frame *profile, const struct vframe_s *vf,
+			     u8 origin, const struct dv_hdr10_l1_rpu_params *synth,
+			     const u8 *payload, size_t size)
+{
+	struct amdv_l5_state_snapshot *state = &profile->l5_source;
+	size_t offset;
+
+	profile->l5_picture = dv_l5_picture_from_vf(vf);
+	if (!profile->l5_picture.vf)
+		return;
+
+	state->origin = origin;
+	state->session_cookie = profile->l5_picture.cookie;
+	state->session_epoch = profile->l5_picture.epoch;
+	state->src_width = profile->l5_picture.width;
+	state->src_height = profile->l5_picture.height;
+	if (!state->src_width || !state->src_height || !dv_l5_eligible(origin))
+		return;
+
+	if (synth) {
+		state->src_l5[0] = synth->active_left;
+		state->src_l5[1] = synth->active_right;
+		state->src_l5[2] = synth->active_top;
+		state->src_l5[3] = synth->active_bottom;
+	} else {
+		offset = dv_l5_offset(payload, size);
+		if (!offset)
+			return;
+		dv_l5_read_edges(payload + offset, state->src_l5);
+	}
+	state->flags |= AMDV_L5_F_HAS_SRC_L5;
+}
+
+static bool dv_l5_want_allow(void)
+{
+	return READ_ONCE(xbmc_meta_level_5) &&
+		!(READ_ONCE(xbmc_meta_level_5_osd_st) && READ_ONCE(dolby_vision_xbmc_osd)) &&
+		!(READ_ONCE(xbmc_meta_level_5_subs_st) && READ_ONCE(dolby_vision_subtitles));
+}
+
+static u32 dv_l5_next_sample(void)
+{
+	if (!++dv_l5_sample_seq)
+		++dv_l5_sample_seq;
+	return dv_l5_sample_seq;
+}
+
+static void dv_l5_pack_mask(struct dv_l5_core3_cache *cache, const u32 *words, bool allow)
+{
+	u8 *l5 = cache->payload + cache->offset;
+	size_t tail = (cache->size - 1 + 3) / 4;
+	u32 shift = ((cache->size - 1) % 4) * 8;
+	u32 padding = shift ? words[tail] & (~0U << shift) : 0;
+	u32 header = words[0] & 0xff000000;
+
+	if (allow)
+		memcpy(l5, cache->unmasked, sizeof(cache->unmasked));
+	else
+		memset(l5, 0, sizeof(cache->unmasked));
+	prepare_dv_meta(&dv_l5_packed_md, cache->payload, cache->size);
+	/* Preserve the register bits outside the declared ETSI payload. */
+	dv_l5_packed_md.raw_metadata[0] |= header;
+	dv_l5_packed_md.raw_metadata[tail] |= padding;
+	cache->allow_l5 = allow;
+}
+
+/* The caller passes the final Core 3 words, including either private YCC submission. */
+static const u32 *dv_l5_cache_core3(const u32 *words, u32 count,
+				   int width, int height, bool scramble)
+{
+	struct dv_l5_core3_cache *cache = &dv_l5_core3;
+	struct amdv_l5_state_snapshot *state = &cache->state;
+	const u32 *output = words;
+
+	cache->picture = new_cp_frame.l5_picture;
+	cache->route = new_cp_frame.hdr_route;
+	*state = new_cp_frame.l5_source;
+	state->output_generation = new_cp_frame.output_generation;
+	state->sample_seq = dv_l5_next_sample();
+	state->out_width = width;
+	state->out_height = height;
+	cache->size = 0;
+	cache->offset = 0;
+	cache->allow_l5 = true;
+	cache->scene_queued = false;
+	if (!scramble || count > DV_CORE3_MD_MAX_WORDS)
+		return words;
+
+#ifdef FORCE_HDMI_META
+	if (count > 20 && words[20] == 0x5140a3e) {
+		memcpy(dv_l5_packed_md.raw_metadata, words, count * sizeof(*words));
+		dv_l5_packed_md.raw_metadata[20] = 0x5140a80;
+		output = dv_l5_packed_md.raw_metadata;
+	}
+#endif
+	cache->size = dv_unpack_core3_meta(cache->payload, sizeof(cache->payload), output, count);
+	cache->offset = dv_l5_offset(cache->payload, cache->size);
+	if (!cache->offset)
+		return output;
+
+	cache->scene_queued = cache->payload[1] != 0;
+	memcpy(cache->unmasked, cache->payload + cache->offset, sizeof(cache->unmasked));
+	if (!dv_l5_eligible(state->origin))
+		return output;
+
+	dv_l5_read_edges(cache->unmasked, state->out_l5);
+	if (!width || !height || is_dv_ll() || new_dovi_setting.dovi_ll_enable ||
+	    new_dovi_setting.diagnostic_enable || dv_hdr_uses_hdr10_over_ipt(&cache->route) ||
+	    (dv_core_output_register_mode != DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL &&
+	     dv_core_output_register_mode != DOLBY_CORE3_OUT_MODE_YCC_TUNNEL))
+		return output;
+
+	state->flags |= AMDV_L5_F_TUNNEL_L5;
+	if (dv_l5_want_allow())
+		return output;
+
+	dv_l5_pack_mask(cache, output, false);
+	if (output != dv_l5_packed_md.raw_metadata && count > dv_l5_packed_md.size)
+		memcpy(dv_l5_packed_md.raw_metadata + dv_l5_packed_md.size,
+		       output + dv_l5_packed_md.size,
+		       (count - dv_l5_packed_md.size) * sizeof(*words));
+	return dv_l5_packed_md.raw_metadata;
+}
+
+static void dv_core3_submit_metadata(const u32 *words, u32 count, int width, int height,
+				      bool scramble, bool reset)
+{
+	words = dv_l5_cache_core3(words, count, width, height, scramble);
+	if (!scramble)
+		return;
+	if (count > DV_CORE3_MD_MAX_WORDS) {
+		pr_dolby_error("core3 metadata size %u > %u !\n", count, DV_CORE3_MD_MAX_WORDS);
+		return;
+	}
+	dv_core3_write_metadata(words, count, max(count, MAX_CORE3_MD_SIZE + 1U),
+				!dv_core3_md_dedup || reset);
+}
+
+static bool dv_l5_core_matches_display(void)
+{
+	const struct dv_l5_core3_cache *cache = &dv_l5_core3;
+
+	return dolby_vision_enable && dolby_vision_on &&
+		dolby_vision_core1_on && dovi_setting_video_flag &&
+		dv_core_output_generation == dv_output_generation &&
+		cache->state.output_generation == dv_core_output_generation &&
+		dv_core_output_mode == dolby_vision_mode &&
+		dv_l5_same_picture(&cache->picture, &dv_l5_displayed) &&
+		dv_l5_same_picture(&cache->picture, &cur_cp_frame.l5_picture) &&
+		dv_hdr_route_equal(&cache->route, &cur_cp_frame.hdr_route);
+}
+
+static bool dv_l5_packet_matches_core(void)
+{
+	const struct dv_hdr_route *route = &dv_l5_core3.route;
+
+	return dv_packet_output_generation == dv_core_output_generation &&
+		(!route->generation ||
+		 (dv_hdr_route_equal(route, &dv_hdr_packet_route) &&
+		  !dv_hdr_wire_needs_commit(route)));
+}
+
+static void dv_l5_update_display(const struct dv_l5_picture *picture)
+{
+	if (!dv_l5_same_picture(picture, &dv_l5_displayed) ||
+	    dv_l5_display_generation != dv_output_generation) {
+		dv_l5_displayed = *picture;
+		dv_l5_display_generation = dv_output_generation;
+		dv_l5_display_seq = dv_l5_next_sample();
+	}
+}
+
+/* Both locks are held. The cached payload is the only mutable metadata here. */
+static void dv_l5_reapply(bool allow)
+{
+	struct dv_l5_core3_cache *cache = &dv_l5_core3;
+
+	if (!dv_l5_displayed.frame_id ||
+	    dolby_vision_mode != DOLBY_VISION_OUTPUT_MODE_IPT_TUNNEL || is_dv_ll() ||
+	    (dolby_vision_flags & (FLAG_DISABE_CORE_SETTING | FLAG_CERTIFICAION)) ||
+	    !dv_l5_eligible(cache->state.origin) || !(cache->state.flags & AMDV_L5_F_TUNNEL_L5) ||
+	    allow == cache->allow_l5 || !dv_l5_core_matches_display() ||
+	    !dv_l5_packet_matches_core())
+		return;
+
+	cache->payload[1] = 0; /* The original submission already sent scene_refresh. */
+	dv_l5_pack_mask(cache, last_md3, allow);
+	dv_core3_metadata_begin();
+	dv_core3_write_metadata(dv_l5_packed_md.raw_metadata, dv_l5_packed_md.size,
+				dv_l5_packed_md.size, false);
+	VSYNC_WR_DV_REG(DOLBY_CORE3_REG_START + 3, 1);
+	VSYNC_WR_DV_REG(DOLBY_CORE3_SWAP_CTRL0, 1);
+}
+
+void dolby_vision_reapply_l5_on_vs(struct vframe_s *disp_vf)
+{
+	struct dv_l5_picture picture = dv_l5_picture_from_vf(disp_vf);
+	unsigned long flags;
+
+	spin_lock_irqsave(&dv_output_lock, flags);
+	spin_lock(&dv_l1_cache_lock);
+	if (!get_video_enabled() || dv_hdr_frame_stale(disp_vf))
+		picture = (struct dv_l5_picture){};
+	dv_l5_update_display(&picture);
+	/* A full submission in this VSYNC still has its scene flag in the RDMA batch. */
+	if (picture.vf && !dv_l5_core3.scene_queued)
+		dv_l5_reapply(dv_l5_want_allow());
+	dv_l5_core3.scene_queued = false;
+	spin_unlock(&dv_l1_cache_lock);
+	spin_unlock_irqrestore(&dv_output_lock, flags);
+}
+EXPORT_SYMBOL(dolby_vision_reapply_l5_on_vs);
+
+static void dv_l5_snapshot_locked(struct amdv_l5_state_snapshot *state)
+{
+	const struct dv_l5_picture *picture = &dv_l5_displayed;
+	const struct dv_hdr_route *route = &dv_hdr_applied_route;
+	bool displayed = picture->vf && get_video_enabled();
+	bool stale;
+
+	spin_lock(&dv_hdr_lock);
+	stale = dv_hdr_picture_stale_locked(picture->cookie, picture->epoch);
+	if (displayed && !stale && dolby_vision_mode == DOLBY_VISION_OUTPUT_MODE_BYPASS &&
+	    !dolby_vision_on && !dolby_vision_core1_on &&
+	    dv_l5_display_generation == dv_output_generation) {
+		bool native = route->generation && route->mode == AMDV_TARGET_ORIGINAL &&
+			route->output_generation == dv_output_generation &&
+			route->cookie == picture->cookie && route->epoch == picture->epoch &&
+			route->frame_id == picture->frame_id;
+
+		if (native || !dv_hdr_policy_for_session(picture->cookie, picture->epoch)) {
+			bool fallback = native ? route->fallback :
+				dv_l5_same_picture(picture, &dv_l5_bypass_fallback);
+
+			state->flags = AMDV_L5_F_COMMITTED;
+			state->origin = fallback ?
+				AMDV_L5_ORIGIN_FALLBACK : AMDV_L5_ORIGIN_PASSTHROUGH;
+			state->sample_seq = dv_l5_display_seq;
+			state->session_cookie = picture->cookie;
+			state->session_epoch = picture->epoch;
+			state->src_width = picture->width;
+			state->src_height = picture->height;
+		}
+	}
+	spin_unlock(&dv_hdr_lock);
+
+	if (displayed && !stale && dv_l5_core_matches_display()) {
+		const struct amdv_l5_state_snapshot *core = &dv_l5_core3.state;
+
+		if (dv_l5_packet_matches_core()) {
+			*state = *core;
+			state->flags |= AMDV_L5_F_COMMITTED;
+		} else if (dv_l5_eligible(core->origin)) {
+			/* Core 3 identifies the route and session while its packet is pending. */
+			state->flags = (core->flags & AMDV_L5_F_TUNNEL_L5) | AMDV_L5_F_TRANSIENT;
+			state->origin = core->origin;
+			state->session_cookie = core->session_cookie;
+			state->session_epoch = core->session_epoch;
+		}
+		if (is_dv_ll())
+			state->flags &= ~AMDV_L5_F_TUNNEL_L5;
+	}
+	state->version = AMDV_L5_STATE_VERSION;
+	state->struct_size = sizeof(*state);
+	state->output_generation = dv_output_generation;
+}
 
 /* Owned by the video sink's primary vsync path through control_path(). */
 static u8 sdr_boost_md_buf[MD_BUF_SIZE];
@@ -5520,7 +5888,7 @@ static inline void source_meta_copy(
   bool level_5_done = false;
   bool level_8_done = false;
   size_t level_size_prev = 0;
-  bool allow_level_5_source;
+  bool source_has_l5;
 
   if (!orig_meta_buffer || !core_meta)
   {
@@ -5561,9 +5929,7 @@ static inline void source_meta_copy(
     (sizeof(core_meta->raw_metadata) / sizeof(u32) - 1) * 4 + 1;
   remaining_space = pack_capacity - ETSI_META_OFFSET;
   remaining_input = orig_meta_size - ETSI_META_OFFSET;
-  allow_level_5_source = (xbmc_meta_level_5 &&
-                         !(xbmc_meta_level_5_osd_st && dolby_vision_xbmc_osd) &&
-                         !(xbmc_meta_level_5_subs_st && dolby_vision_subtitles));
+  source_has_l5 = dv_l5_offset(orig_meta_buffer, orig_meta_size) != 0;
 
   if ((debug_dolby & 4) && dump_enable)
     dump_buffer("DOLBY source_meta_copy: combined ETSI display management metadata BEFORE processing", combo_meta_buffer, combo_meta_size);
@@ -5583,12 +5949,11 @@ static inline void source_meta_copy(
     }
     level_size = payload_size + 5;
 
-    if (level_1_done && !level_5_done && (level > 5) &&
+    if (level_1_done && !source_has_l5 && !level_5_done && (level > 5) &&
         (remaining_space >= LEVEL_5_LENGTH))
     {
       memcpy(combo_index, LEVEL_5_DATA, LEVEL_5_LENGTH);
-      if (allow_level_5_source)
-        dv_l5_transform(combo_index, level5_h_o, 0, 0, level5_w_o, 0, 0);
+      dv_l5_transform(combo_index, level5_h_o, 0, 0, level5_w_o, 0, 0);
       combo_index += LEVEL_5_LENGTH;
       combo_meta_size += LEVEL_5_LENGTH;
       remaining_space -= LEVEL_5_LENGTH;
@@ -5606,13 +5971,13 @@ static inline void source_meta_copy(
                     (level_size_prev != level_size));
 
     if (((level > 0) && (level < 5)) ||
-        (allow_level_5_source && (level == 5)) ||
+        (level == 5 && level_size == LEVEL_5_LENGTH && !level_5_done) ||
         (level == 7) ||
         (!level_8_done && (level == 8)) ||
         (level > 8))
     {
       memcpy(combo_index, orig_index, level_size);
-      if (level == 5 && level_size >= LEVEL_5_LENGTH)
+      if (level == 5)
       {
         dv_l5_transform(combo_index, level5_h_o, src_height, vd1_v,
                        level5_w_o, src_width, vd1_w);
@@ -5636,8 +6001,7 @@ static inline void source_meta_copy(
       (remaining_space >= LEVEL_5_LENGTH))
   {
     memcpy(combo_index, LEVEL_5_DATA, LEVEL_5_LENGTH);
-    if (allow_level_5_source)
-      dv_l5_transform(combo_index, level5_h_o, 0, 0, level5_w_o, 0, 0);
+    dv_l5_transform(combo_index, level5_h_o, 0, 0, level5_w_o, 0, 0);
     combo_index += LEVEL_5_LENGTH;
     combo_meta_size += LEVEL_5_LENGTH;
     num_levels++;
@@ -11816,39 +12180,13 @@ setup_control_path:
 		}
 		source_meta_copy(use_md_buf, md_size_use, &new_dovi_setting.md_reg3,
 				 level5_h_o, src_h, vd1_h, level5_w_o, src_w, vd1_w);
-		xbmc_osd_reapply_pending = false;
-	}
-	else if (flag >= 0 && !vf && xbmc_osd_reapply_pending &&
-		 (dst_format == FORMAT_DOVI) && !is_dv_ll() &&
-		 dolby_vision_core1_on &&
-		 (dovi_setting.src_format == FORMAT_DOVI))
-	{
-		unsigned long l1_flags;
-		bool synth_source;
-
-		spin_lock_irqsave(&dv_l1_cache_lock, l1_flags);
-		synth_source = dv_l1_synth_source_locked();
-		synth_expected = dv_l1_pending_setting_id;
-		if ((!synth_source ||
-		     dv_l1_synth_slot_valid_locked(NULL, &synth_expected)) &&
-		    md_buf[current_id & 1] &&
-		    md_buf_size[current_id & 1] >= ETSI_META_OFFSET) {
-			source_meta_copy(md_buf[current_id & 1],
-					 md_buf_size[current_id & 1],
-					 &new_dovi_setting.md_reg3,
-					 0, 0, 0, 0, 0, 0);
-			if (synth_source) {
-				used_synth_md = true;
-				synth_snap_slot = dv_l1_meta_slots[current_id & 1];
-			}
-			xbmc_osd_reapply_pending = false;
-		}
-		spin_unlock_irqrestore(&dv_l1_cache_lock, l1_flags);
 	}
 
 	if (flag >= 0) {
+		const struct dv_hdr10_l1_rpu_params *synth = NULL;
 		unsigned long l1_flags;
-		bool pending_valid;
+		bool pending_valid, dv_output;
+		u8 origin, dynamic_synth;
 
 		spin_lock_irqsave(&dv_l1_cache_lock, l1_flags);
 		pending_valid = dv_l1_publish_pending_locked(vf, used_synth_md,
@@ -11929,6 +12267,20 @@ setup_control_path:
 		}
 		profile.sdr = custom_sdr_dovi5;
 		profile.hdr = custom_hdr_dovi5;
+		dv_output = dst_format == FORMAT_DOVI && !dv_hdr_uses_hdr10_over_ipt(route) &&
+			!(new_dovi_setting.dovi_ll_enable && !route->prepare_wire &&
+			  READ_ONCE(xbmc_dv_hdr10_for_dv_ll));
+		dynamic_synth = dyn_meta.synth_active ? dyn_meta.source_kind : AMDV_META_SRC_NONE;
+		origin = dv_l5_origin(dv_output, src_format == FORMAT_DOVI, used_synth_md,
+				     dynamic_synth,
+				     (route->fallback && !used_synth_md && !dynamic_synth) ||
+				     dyn_meta.synth_fallback || retry_used ||
+				     (dv_output && is_true_hdr10_src && l1_mode && !used_synth_md));
+		if (used_synth_md)
+			synth = &synth_snap_slot.rpu;
+		else if (dyn_meta.synth_active)
+			synth = &dyn_meta.rpu;
+		dv_l5_set_source(&profile, vf, origin, synth, use_md_buf, md_size_use);
 
 		if (debug_dolby & 0x100)
 			pr_dolby_dbg("ll_enable=%d,diagnostic=%d,ll_policy=%d\n",
@@ -12055,6 +12407,8 @@ unsupported_submission:
 	dv_stb_clear_pending_locked();
 	dolby_vision_mode = DOLBY_VISION_OUTPUT_MODE_BYPASS;
 	dolby_vision_target_mode = dolby_vision_mode;
+	if (!managed)
+		dv_l5_bypass_fallback = dv_l5_picture_from_vf(vf);
 	if (managed) {
 		if (!route->prepare_wire) {
 			route->action = AMDV_VS10_OVERRIDE_ORIGINAL;
@@ -13738,6 +14092,34 @@ out:
 	return ret;
 }
 
+static long amdv_get_l5_state(void __user *argp)
+{
+	struct amdv_l5_state_snapshot state = {};
+	unsigned long flags;
+
+	BUILD_BUG_ON(sizeof(state) != 56);
+	BUILD_BUG_ON(offsetof(struct amdv_l5_state_snapshot, flags) != 8);
+	BUILD_BUG_ON(offsetof(struct amdv_l5_state_snapshot, output_generation) != 12);
+	BUILD_BUG_ON(offsetof(struct amdv_l5_state_snapshot, sample_seq) != 16);
+	BUILD_BUG_ON(offsetof(struct amdv_l5_state_snapshot, session_cookie) != 20);
+	BUILD_BUG_ON(offsetof(struct amdv_l5_state_snapshot, session_epoch) != 24);
+	BUILD_BUG_ON(offsetof(struct amdv_l5_state_snapshot, src_width) != 28);
+	BUILD_BUG_ON(offsetof(struct amdv_l5_state_snapshot, src_l5) != 32);
+	BUILD_BUG_ON(offsetof(struct amdv_l5_state_snapshot, out_width) != 40);
+	BUILD_BUG_ON(offsetof(struct amdv_l5_state_snapshot, out_l5) != 44);
+	BUILD_BUG_ON(offsetof(struct amdv_l5_state_snapshot, origin) != 52);
+	BUILD_BUG_ON(offsetof(struct amdv_l5_state_snapshot, reserved) != 53);
+	BUILD_BUG_ON(AMDV_IOC_GET_L5_STATE != 0x80384406);
+
+	spin_lock_irqsave(&dv_output_lock, flags);
+	spin_lock(&dv_l1_cache_lock);
+	dv_l5_snapshot_locked(&state);
+	spin_unlock(&dv_l1_cache_lock);
+	spin_unlock_irqrestore(&dv_output_lock, flags);
+
+	return copy_to_user(argp, &state, sizeof(state)) ? -EFAULT : 0;
+}
+
 static long amdolby_vision_do_ioctl(unsigned int cmd, void __user *argp)
 {
 	struct amdv_output_meta_snapshot snap;
@@ -13758,6 +14140,8 @@ static long amdolby_vision_do_ioctl(unsigned int cmd, void __user *argp)
 		return amdv_get_hdr_wire(argp);
 	case AMDV_IOC_ACK_HDR_WIRE:
 		return amdv_ack_hdr_wire(argp);
+	case AMDV_IOC_GET_L5_STATE:
+		return amdv_get_l5_state(argp);
 	case AMDV_IOC_GET_OUTPUT_META:
 		break;
 	default:

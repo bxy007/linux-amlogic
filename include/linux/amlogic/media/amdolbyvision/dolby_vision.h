@@ -209,6 +209,7 @@ int parse_sei_and_meta_ext(
 void dolby_vision_clear_buf(void);
 
 #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
+void dolby_vision_reapply_l5_on_vs(struct vframe_s *disp_vf);
 bool amdv_hdr_has_policy(const struct vframe_s *vf);
 bool amdv_hdr_wait_wire(struct vframe_s *vf);
 bool amdv_hdr_wait_drop_el(struct vframe_s *vf);
@@ -234,6 +235,11 @@ bool dv_hdr10_l1_analyze_vframe_uv(struct vframe_s *vf, u32 session_id,
 				   bool backlogged, bool dw_nv12);
 void dv_hdr10_l1_reset(void);
 #else
+static inline void dolby_vision_reapply_l5_on_vs(struct vframe_s *disp_vf)
+{
+	(void)disp_vf;
+}
+
 static inline int amdv_get_bypass_selected_dyn_format(struct vframe_s *vf)
 {
 	return -ENOENT;

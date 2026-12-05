@@ -247,6 +247,45 @@ struct amdv_output_meta_snapshot {
 	__u8  rpu_rbsp[AMDV_SYNTH_RPU_MAX_BYTES];
 };
 
+#define AMDV_L5_STATE_VERSION 1U
+#define AMDV_L5_F_COMMITTED   (1U << 0)
+#define AMDV_L5_F_HAS_SRC_L5  (1U << 1)
+#define AMDV_L5_F_TUNNEL_L5   (1U << 2)
+/* Route identity is known while Core 3's HDMI packet commit is pending. */
+#define AMDV_L5_F_TRANSIENT   (1U << 3)
+
+enum amdv_l5_origin {
+	AMDV_L5_ORIGIN_NONE            = 0,
+	AMDV_L5_ORIGIN_NATIVE_DV       = 1,
+	AMDV_L5_ORIGIN_SYNTH_HDR10     = 2,
+	AMDV_L5_ORIGIN_SYNTH_HDR10PLUS = 3,
+	AMDV_L5_ORIGIN_SYNTH_VIVID_PQ  = 4,
+	AMDV_L5_ORIGIN_SYNTH_VIVID_HLG = 5,
+	AMDV_L5_ORIGIN_LEGACY_VS10     = 6,
+	AMDV_L5_ORIGIN_FALLBACK        = 7,
+	AMDV_L5_ORIGIN_PASSTHROUGH     = 8,
+};
+
+struct amdv_l5_state_snapshot {
+	__u32 version;
+	__u32 struct_size;
+	__u32 flags;
+	__u32 output_generation;
+	__u32 sample_seq;
+	__u32 session_cookie;
+	__u32 session_epoch;
+	/* Decoded raster, followed by left, right, top and bottom offsets. */
+	__u16 src_width;
+	__u16 src_height;
+	__u16 src_l5[4];
+	/* Core 3 raster and offsets before applying the OSD/subtitle mask. */
+	__u16 out_width;
+	__u16 out_height;
+	__u16 out_l5[4];
+	__u8 origin;
+	__u8 reserved[3];
+};
+
 #define AMDV_IOC_GET_OUTPUT_META \
 	_IOR(AMDV_IOC_MAGIC, 0x01, struct amdv_output_meta_snapshot)
 #define AMDV_IOC_SET_HDR_POLICY \
@@ -257,5 +296,7 @@ struct amdv_output_meta_snapshot {
 	_IOR(AMDV_IOC_MAGIC, 0x04, struct amdv_hdr_wire_request)
 #define AMDV_IOC_ACK_HDR_WIRE \
 	_IOW(AMDV_IOC_MAGIC, 0x05, struct amdv_hdr_wire_request)
+#define AMDV_IOC_GET_L5_STATE \
+	_IOR(AMDV_IOC_MAGIC, 0x06, struct amdv_l5_state_snapshot)
 
 #endif /* _UAPI_AMLOGIC_AMDOLBY_VISION_UAPI_H */
