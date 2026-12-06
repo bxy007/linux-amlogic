@@ -71,6 +71,7 @@
 #include "hw/hw_clk.h"
 #include "hdmi_tx_hdcp.h"
 #include "hdmi_tx_calibration.h"
+#include "hdmitx_csc_state.h"
 
 #define HDMI_TX_COUNT 32
 #define HDMI_TX_POOL_NUM  6
@@ -3329,52 +3330,6 @@ static void hdmitx_set_emp_pkt(unsigned char *data, unsigned int type,
 	hdev->hwop.cntlconfig(hdev, CONF_EMP_PHY_ADDR, phys_ptr);
 }
 
-/* The AVI colorspace can change without reprogramming the pixel packer.
- * The DWC input is YUV; the CSC selects RGB and the VPU selects 4:2:0.
- */
-static bool hdmitx_decode_pixel_format(unsigned int vp_conf,
-	unsigned int vp_remap, unsigned int vp_pr_cd, unsigned int vpu_fmt,
-	bool csc_enabled, unsigned int *cs, unsigned int *depth)
-{
-	static const unsigned int depth_bits[] = { 8, 10, 12, 16 };
-	unsigned int depth_code = (vp_pr_cd >> 4) & 0xf;
-
-	switch (vp_conf & 0x3) {
-	case 1: /* YUV422 remapper */
-		if (csc_enabled || !(vp_conf & BIT(3)) || (vp_remap & 0x3) == 3)
-			return false;
-		*cs = COLORSPACE_YUV422;
-		*depth = depth_bits[vp_remap & 0x3];
-		return true;
-	case 0: /* deep-color pixel packing */
-		if (!(vp_conf & BIT(5)) || depth_code < COLORDEPTH_30B ||
-		    depth_code > COLORDEPTH_48B)
-			return false;
-		break;
-	default: /* 8-bit bypass */
-		if (!(vp_conf & BIT(6)) ||
-		    (depth_code && depth_code != COLORDEPTH_24B))
-			return false;
-		depth_code = COLORDEPTH_24B;
-		break;
-	}
-
-	switch (vpu_fmt & 0x3) {
-	case 0:
-		*cs = csc_enabled ? COLORSPACE_RGB444 : COLORSPACE_YUV444;
-		break;
-	case 2:
-		if (csc_enabled)
-			return false;
-		*cs = COLORSPACE_YUV420;
-		break;
-	default:
-		return false;
-	}
-	*depth = depth_bits[depth_code - COLORDEPTH_24B];
-	return true;
-}
-
 /*config attr*/
 static ssize_t show_config(struct device *dev,
 	struct device_attribute *attr, char *buf)
@@ -3385,7 +3340,7 @@ static ssize_t show_config(struct device *dev,
 	unsigned int avi_conf0 = 0, avi_conf1 = 0, avi_conf2 = 0, avi_conf3 = 0;
 	unsigned int video_map = 0, physical_cs = 0, physical_depth = 0;
 	unsigned int vp_conf = 0, vp_remap = 0, vp_pr_cd = 0, vpu_fmt = 0;
-	bool physical_ready = false, csc_enabled = false;
+	bool physical_ready = false, csc_yuv_to_rgb = false;
 	bool physical_known = false;
 	int dv_transport, applied_dv_transport, frac_rate_policy;
 	enum hdmi_vic cur_vic;
@@ -3432,7 +3387,7 @@ static ssize_t show_config(struct device *dev,
 			vp_remap = hdmitx_rd_reg(HDMITX_DWC_VP_REMAP);
 			vp_pr_cd = hdmitx_rd_reg(HDMITX_DWC_VP_PR_CD);
 			vpu_fmt = hd_read_reg(P_VPU_HDMI_FMT_CTRL);
-			csc_enabled = hdmitx_rd_reg(HDMITX_DWC_MC_FLOWCTRL) & BIT(0);
+			csc_yuv_to_rgb = hdmitx_hw_csc_is_yuv_to_rgb();
 		}
 	}
 	if (hdr_sdr_pending) {
@@ -3450,7 +3405,8 @@ static ssize_t show_config(struct device *dev,
 		eotf = eotf_hdr[packet_type & ~HDMI_HDR_TYPE];
 	if (physical_ready)
 		physical_known = hdmitx_decode_pixel_format(vp_conf, vp_remap,
-			vp_pr_cd, vpu_fmt, csc_enabled, &physical_cs, &physical_depth);
+			vp_pr_cd, vpu_fmt, video_map, csc_yuv_to_rgb,
+			&physical_cs, &physical_depth);
 
 	pos += scnprintf(buf + pos, PAGE_SIZE - pos, "cur_VIC: %d\n", cur_vic);
 	pos += scnprintf(buf + pos, PAGE_SIZE - pos, "HDR SDR pending ms: %u\n",

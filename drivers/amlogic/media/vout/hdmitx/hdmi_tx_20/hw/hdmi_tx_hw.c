@@ -53,6 +53,7 @@
 #include <linux/amlogic/media/vpu/vpu.h>
 #endif
 #include "reg_sc2.h"
+#include "../hdmitx_csc_state.h"
 
 static void mode420_half_horizontal_para(void);
 static void hdmi_phy_suspend(void);
@@ -5382,6 +5383,37 @@ static void hdmitx_csc_write_yuv_to_rgb(enum hdmitx_csc_std std,
 		hdmitx_csc_pick_offset(t->c4_8, t->c4_10, t->c4_12, color_depth));
 }
 
+static u16 hdmitx_csc_read_coeff(unsigned int msb_reg, unsigned int lsb_reg)
+{
+	unsigned int msb = hdmitx_rd_reg(msb_reg);
+	unsigned int lsb = hdmitx_rd_reg(lsb_reg);
+
+	return hdmitx_csc_coeff_from_regs(msb, lsb);
+}
+
+static bool hdmitx_csc_yuv_to_rgb_locked(unsigned int scale)
+{
+	unsigned int flowctrl = hdmitx_rd_reg(HDMITX_DWC_MC_FLOWCTRL);
+	unsigned int b1 = hdmitx_csc_read_coeff(HDMITX_DWC_CSC_COEF_B1_MSB,
+					       HDMITX_DWC_CSC_COEF_B1_LSB);
+
+	return hdmitx_csc_is_yuv_to_rgb(flowctrl, scale, b1);
+}
+
+bool hdmitx_hw_csc_is_yuv_to_rgb(void)
+{
+	unsigned long flags;
+	unsigned int scale;
+	bool yuv_to_rgb;
+
+	spin_lock_irqsave(&hdmitx_csc_lock, flags);
+	scale = hdmitx_rd_reg(HDMITX_DWC_CSC_SCALE);
+	yuv_to_rgb = hdmitx_csc_yuv_to_rgb_locked(scale);
+	spin_unlock_irqrestore(&hdmitx_csc_lock, flags);
+
+	return yuv_to_rgb;
+}
+
 static void hdmitx_set_avi_colorimetry(struct hdmitx_dev *hdev, unsigned int cmd)
 {
 	enum hdmitx_csc_std std;
@@ -5393,20 +5425,21 @@ static void hdmitx_set_avi_colorimetry(struct hdmitx_dev *hdev, unsigned int cmd
 		hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF2, 0, 4, 3);
 	} else if (cmd == SET_AVI_BT2020 ||
 		   (cmd == CLR_AVI_BT2020 && hdev->para)) {
+		unsigned int scale;
+
 		std = cmd == SET_AVI_BT2020 ? HDMITX_CSC_BT2020 :
 		      hdmitx_default_csc_std(hdev);
 		/* The AVI colorimetry encodings are 1 (601), 2 (709), 3 (extended). */
 		hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF1, std + 1, 6, 2);
 		hdmitx_set_reg_bits(HDMITX_DWC_FC_AVICONF2,
 				    std == HDMITX_CSC_BT2020 ? 6 : 0, 4, 3);
-		/* The DWC input is YUV, and only its RGB route enables CSC. */
-		if ((hdmitx_rd_reg(HDMITX_DWC_MC_FLOWCTRL) & BIT(0)) &&
-		    hdmitx_rd_reg(HDMITX_DWC_CSC_COEF_A2_MSB) !=
-			    hdmitx_csc_yuv_to_rgb[std].a2 >> 8) {
+		scale = hdmitx_rd_reg(HDMITX_DWC_CSC_SCALE);
+		if (hdmitx_csc_yuv_to_rgb_locked(scale) &&
+		    hdmitx_csc_read_coeff(HDMITX_DWC_CSC_COEF_A2_MSB,
+					  HDMITX_DWC_CSC_COEF_A2_LSB) !=
+			    hdmitx_csc_yuv_to_rgb[std].a2) {
 			/* Preserve the active CSC depth, including forced 8-bit DVI. */
-			unsigned int depth = hdmitx_rd_reg(HDMITX_DWC_CSC_SCALE) >> 4;
-
-			hdmitx_csc_write_yuv_to_rgb(std, depth);
+			hdmitx_csc_write_yuv_to_rgb(std, (scale >> 4) & 0xf);
 		}
 	}
 	spin_unlock_irqrestore(&hdmitx_csc_lock, flags);
