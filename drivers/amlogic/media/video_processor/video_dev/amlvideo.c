@@ -76,7 +76,6 @@ AMLVIDEO_MINOR_VERSION, AMLVIDEO_RELEASE)
 #define RECEIVER_NAME_PIP "aml_video"
 #define PROVIDER_NAME_PIP "aml_video"
 
-#define AMLVIDEO_POOL_SIZE 16
 /*extern bool omx_secret_mode;*/
 
 static u32 omx_freerun_index = 0;
@@ -153,20 +152,41 @@ static struct vivi_fmt formats[] = {
  *           provider operations
  * -----------------------------------------------------------------
  */
+/* Call with q_lock held once the instance is visible to VFM. */
+static void amlvideo_init_queues(struct vivi_dev *dev)
+{
+	vfq_init(&dev->q_ready, ARRAY_SIZE(dev->amlvideo_pool_ready),
+		 dev->amlvideo_pool_ready);
+	vfq_init(&dev->q_omx, ARRAY_SIZE(dev->amlvideo_pool_omx),
+		 dev->amlvideo_pool_omx);
+}
+
 static struct vframe_s *amlvideo_vf_peek(void *op_arg)
 {
 	struct vivi_dev *dev = (struct vivi_dev *)op_arg;
+	struct vframe_s *vf = NULL;
+	unsigned long flags;
 
-	return vfq_peek(&dev->q_ready);
+	spin_lock_irqsave(&dev->q_lock, flags);
+	if (dev->state == AMLVIDEO_RUNNING)
+		vf = vfq_peek(&dev->q_ready);
+	spin_unlock_irqrestore(&dev->q_lock, flags);
+	return vf;
 }
 
 static struct vframe_s *amlvideo_vf_get(void *op_arg)
 {
-	struct vframe_s *vf;
 	struct vivi_dev *dev = (struct vivi_dev *)op_arg;
+	struct vframe_s *vf = NULL;
+	unsigned long flags;
+	int __maybe_unused ready_level;
 
-	vf = vfq_pop(&dev->q_ready);
-	ATRACE_COUNTER(dev->v4l2_dev.name, vfq_level(&dev->q_ready));
+	spin_lock_irqsave(&dev->q_lock, flags);
+	if (dev->state == AMLVIDEO_RUNNING)
+		vf = vfq_pop(&dev->q_ready);
+	ready_level = vfq_level(&dev->q_ready);
+	spin_unlock_irqrestore(&dev->q_lock, flags);
+	ATRACE_COUNTER(dev->v4l2_dev.name, ready_level);
 	return vf;
 }
 
@@ -197,16 +217,18 @@ static int amlvideo_event_cb(int type, void *data, void *private_data)
 
 static int amlvideo_vf_states(struct vframe_states *states, void *op_arg)
 {
-	/* unsigned long flags; */
-	/* spin_lock_irqsave(&lock, flags); */
 	struct vivi_dev *dev = (struct vivi_dev *)op_arg;
-	int avail_count = vfq_level(&dev->q_ready) + vfq_level(&dev->q_omx);
+	unsigned long flags;
+	int avail_count;
 
+	spin_lock_irqsave(&dev->q_lock, flags);
+	avail_count = vfq_level(&dev->q_ready) + vfq_level(&dev->q_omx);
 	states->vf_pool_size = AMLVIDEO_POOL_SIZE;
 	states->buf_recycle_num = 0;
-	states->buf_free_num = AMLVIDEO_POOL_SIZE - avail_count;
+	states->buf_free_num = avail_count < AMLVIDEO_POOL_SIZE ?
+		AMLVIDEO_POOL_SIZE - avail_count : 0;
 	states->buf_avail_num = avail_count;
-	/* spin_unlock_irqrestore(&lock, flags); */
+	spin_unlock_irqrestore(&dev->q_lock, flags);
 	return 0;
 }
 
@@ -239,45 +261,58 @@ static int video_receiver_event_fun(int type, void *data, void *private_data)
 {
 	struct vframe_states states;
 	struct vivi_dev *dev = (struct vivi_dev *)private_data;
+	unsigned long flags;
 
 	if (type == VFRAME_EVENT_PROVIDER_UNREG) {
+		struct vframe_s *retired[2 * AMLVIDEO_POOL_SIZE];
 		struct vframe_s *rel_vf;
+		int count = 0;
+		int i;
 
 		AMLVIDEO_DBG("AML:VFRAME_EVENT_PROVIDER_UNREG\n");
+		mutex_lock(&dev->lifecycle_mutex);
 		mutex_lock(&dev->vf_mutex);
-		if (drop_frame_enable) {
-			while ((rel_vf = vfq_pop(&dev->q_omx))) {
-				if (rel_vf->type &
-				    (VIDTYPE_DI_PW | VIDTYPE_INTERLACE))
-					dim_post_keep_cmd_release2(rel_vf);
-			}
-			while ((rel_vf = vfq_pop(&dev->q_ready))) {
-				if (rel_vf->type &
-				    (VIDTYPE_DI_PW | VIDTYPE_INTERLACE))
-					dim_post_keep_cmd_release2(rel_vf);
-			}
-		}
-		if (vf_get_receiver(dev->vf_provider_name)) {
-			AMLVIDEO_DBG("unreg:amlvideo\n");
+		spin_lock_irqsave(&dev->q_lock, flags);
+		dev->state = AMLVIDEO_STOPPED;
+		spin_unlock_irqrestore(&dev->q_lock, flags);
+		mutex_unlock(&dev->vf_mutex);
+
+		if (dev->provider_registered) {
 			vf_unreg_provider(&dev->video_vf_prov);
 			if (dev->inst == 0)
 				omx_secret_mode = false;
 		}
+
+		mutex_lock(&dev->vf_mutex);
+		spin_lock_irqsave(&dev->q_lock, flags);
+		dev->provider_registered = false;
+		if (READ_ONCE(drop_frame_enable)) {
+			while ((rel_vf = vfq_pop(&dev->q_omx)))
+				retired[count++] = rel_vf;
+			while ((rel_vf = vfq_pop(&dev->q_ready)))
+				retired[count++] = rel_vf;
+		}
+		spin_unlock_irqrestore(&dev->q_lock, flags);
+		for (i = 0; i < count; i++) {
+			if (retired[i]->type & (VIDTYPE_DI_PW | VIDTYPE_INTERLACE))
+				dim_post_keep_cmd_release2(retired[i]);
+		}
 		dev->first_frame = 0;
-		vfq_init(&dev->q_ready, AMLVIDEO_POOL_SIZE,
-			&dev->amlvideo_pool_ready[0]);
-		vfq_init(&dev->q_omx, AMLVIDEO_POOL_SIZE,
-			&dev->amlvideo_pool_omx[0]);
+		spin_lock_irqsave(&dev->q_lock, flags);
+		amlvideo_init_queues(dev);
+		spin_unlock_irqrestore(&dev->q_lock, flags);
 		mutex_unlock(&dev->vf_mutex);
-	}
-	if (type == VFRAME_EVENT_PROVIDER_REG) {
+		mutex_unlock(&dev->lifecycle_mutex);
+	} else if (type == VFRAME_EVENT_PROVIDER_REG) {
 		AMLVIDEO_DBG("AML:VFRAME_EVENT_PROVIDER_REG\n");
+		mutex_lock(&dev->lifecycle_mutex);
 		mutex_lock(&dev->vf_mutex);
 
 		dev->vf = NULL;
 		dev->first_frame = 0;
 		dev->frame_num = 0;
 		mutex_unlock(&dev->vf_mutex);
+		mutex_unlock(&dev->lifecycle_mutex);
 	} else if (type == VFRAME_EVENT_PROVIDER_QUREY_STATE) {
 		amlvideo_vf_states(&states, dev);
 		if (states.buf_avail_num > 0) {
@@ -293,28 +328,42 @@ static int video_receiver_event_fun(int type, void *data, void *private_data)
 		}
 		/*break;*/
 	} else if (type == VFRAME_EVENT_PROVIDER_START) {
+		bool registered;
+
 		AMLVIDEO_DBG("AML:VFRAME_EVENT_PROVIDER_START\n");
-		mutex_lock(&dev->vf_mutex);
-		if (vf_get_receiver(dev->vf_provider_name)) {
-			struct vframe_receiver_s *aaa = vf_get_receiver(
-				dev->vf_provider_name);
-			if (aaa)
-				AMLVIDEO_DBG("aaa->name=%s", aaa->name);
-			if (dev->inst == 0)
-				omx_secret_mode = true;
-			vfq_init(&dev->q_ready, AMLVIDEO_POOL_SIZE,
-					&dev->amlvideo_pool_ready[0]);
-			vfq_init(&dev->q_omx, AMLVIDEO_POOL_SIZE,
-					&dev->amlvideo_pool_omx[0]);
-			vf_provider_init(&dev->video_vf_prov,
-						dev->vf_provider_name,
-						&amlvideo_vf_provider, dev);
-			vf_reg_provider(&dev->video_vf_prov);
-			vf_notify_receiver(dev->vf_provider_name,
-						VFRAME_EVENT_PROVIDER_START,
-						NULL);
+		mutex_lock(&dev->lifecycle_mutex);
+		if (dev->provider_registered ||
+		    !vf_get_receiver(dev->vf_provider_name)) {
+			mutex_unlock(&dev->lifecycle_mutex);
+			return 0;
 		}
+
+		mutex_lock(&dev->vf_mutex);
+		spin_lock_irqsave(&dev->q_lock, flags);
+		amlvideo_init_queues(dev);
+		dev->first_frame = 0;
+		dev->state = AMLVIDEO_RUNNING;
+		spin_unlock_irqrestore(&dev->q_lock, flags);
 		mutex_unlock(&dev->vf_mutex);
+
+		vf_provider_init(&dev->video_vf_prov, dev->vf_provider_name,
+				 &amlvideo_vf_provider, dev);
+		if (dev->inst == 0)
+			omx_secret_mode = true;
+		registered = vf_reg_provider(&dev->video_vf_prov) == 0;
+		mutex_lock(&dev->vf_mutex);
+		spin_lock_irqsave(&dev->q_lock, flags);
+		dev->provider_registered = registered;
+		if (!registered)
+			dev->state = AMLVIDEO_STOPPED;
+		spin_unlock_irqrestore(&dev->q_lock, flags);
+		mutex_unlock(&dev->vf_mutex);
+		if (registered)
+			vf_notify_receiver(dev->vf_provider_name,
+					   VFRAME_EVENT_PROVIDER_START, NULL);
+		else if (dev->inst == 0)
+			omx_secret_mode = false;
+		mutex_unlock(&dev->lifecycle_mutex);
 	} else if (type == VFRAME_EVENT_PROVIDER_FR_HINT) {
 		vf_notify_receiver(dev->vf_provider_name,
 			VFRAME_EVENT_PROVIDER_FR_HINT, data);
@@ -322,15 +371,31 @@ static int video_receiver_event_fun(int type, void *data, void *private_data)
 		vf_notify_receiver(dev->vf_provider_name,
 		VFRAME_EVENT_PROVIDER_FR_END_HINT, data);
 	} else if (type == VFRAME_EVENT_PROVIDER_RESET) {
-		dev->first_frame = 0;
-		vfq_init(&dev->q_ready, AMLVIDEO_POOL_SIZE,
-			&dev->amlvideo_pool_ready[0]);
-		vfq_init(&dev->q_omx, AMLVIDEO_POOL_SIZE,
-			&dev->amlvideo_pool_omx[0]);
+		mutex_lock(&dev->lifecycle_mutex);
+		mutex_lock(&dev->vf_mutex);
+		spin_lock_irqsave(&dev->q_lock, flags);
+		/* Ignore READY until the downstream reset and local flush finish. */
+		dev->state = AMLVIDEO_STOPPED;
+		spin_unlock_irqrestore(&dev->q_lock, flags);
+		mutex_unlock(&dev->vf_mutex);
+		if (dev->provider_registered)
+			vf_notify_receiver(dev->vf_provider_name,
+					   VFRAME_EVENT_PROVIDER_RESET, data);
 
-		vf_notify_receiver(dev->vf_provider_name,
-			VFRAME_EVENT_PROVIDER_RESET, data);
+		mutex_lock(&dev->vf_mutex);
+		spin_lock_irqsave(&dev->q_lock, flags);
+		dev->first_frame = 0;
+		amlvideo_init_queues(dev);
+		if (dev->provider_registered)
+			dev->state = AMLVIDEO_RESETTING;
+		spin_unlock_irqrestore(&dev->q_lock, flags);
+		mutex_unlock(&dev->vf_mutex);
+		mutex_unlock(&dev->lifecycle_mutex);
 	} else if (type == VFRAME_EVENT_PROVIDER_VFRAME_READY) {
+		spin_lock_irqsave(&dev->q_lock, flags);
+		if (dev->state == AMLVIDEO_RESETTING)
+			dev->state = AMLVIDEO_RUNNING;
+		spin_unlock_irqrestore(&dev->q_lock, flags);
 		if (vf_peek(dev->vf_receiver_name) != NULL)
 			wake_up_interruptible(&dev->wq);
 	}
@@ -566,32 +631,68 @@ static int vidioc_querybuf(struct file *file, void *priv, struct v4l2_buffer *p)
 
 static int vidioc_qbuf(struct file *file, void *priv, struct v4l2_buffer *p)
 {
-	u32 index;
-	struct vframe_s *vf;
 	struct vivi_dev *dev = video_drvdata(file);
-	while ((vf = vfq_peek(&dev->q_omx)))
-	{
-		index = (u32)vf->pts_us64;
-		vf = vfq_pop(&dev->q_omx);
-		if (drop_frame_enable) {
-			if (p->index > index)
-				vf->flag |= VFRAME_FLAG_DROP_FRAME;
-			else if (p->index == index &&
-				 (p->flags & V4L2_BUF_FLAG_DONE))
-				vf->flag |= VFRAME_FLAG_DROP_FRAME;
-		}
-		vfq_push(&dev->q_ready, vf);
-		ATRACE_COUNTER(dev->v4l2_dev.name, vfq_level(&dev->q_omx));
-		ATRACE_COUNTER(dev->v4l2_dev.name, vfq_level(&dev->q_ready));
-		vf_notify_receiver(
-				dev->vf_provider_name,
-				VFRAME_EVENT_PROVIDER_VFRAME_READY,
-				NULL);
+	struct vfq_s *omx = &dev->q_omx;
+	struct vframe_s *vf;
+	unsigned long flags;
+	int ret = -ENOENT;
+	int omx_level, batch, pos, i;
+	int __maybe_unused ready_level;
+	bool drop, notify;
 
-		if (p->index == index)
+	mutex_lock(&dev->lifecycle_mutex);
+	mutex_lock(&dev->vf_mutex);
+	spin_lock_irqsave(&dev->q_lock, flags);
+	if (dev->state != AMLVIDEO_RUNNING)
+		goto unlock;
+
+	omx_level = vfq_level(omx);
+	pos = omx->rp;
+	for (batch = 1; batch <= omx_level; batch++) {
+		if ((u32)omx->pool[pos]->pts_us64 == p->index)
 			break;
+		if (++pos == omx->size)
+			pos = 0;
 	}
+	if (batch > omx_level)
+		goto unlock;
+
+	if (vfq_level(&dev->q_ready) + batch > AMLVIDEO_POOL_SIZE) {
+		ret = -ENOSPC;
+		goto unlock;
+	}
+
+	drop = READ_ONCE(drop_frame_enable);
+	for (i = 0; i < batch; i++) {
+		vf = vfq_pop(omx);
+		if (drop && (i + 1 < batch || (p->flags & V4L2_BUF_FLAG_DONE)))
+			vf->flag |= VFRAME_FLAG_DROP_FRAME;
+		vfq_push(&dev->q_ready, vf);
+	}
+	omx_level = vfq_level(omx);
+	ready_level = vfq_level(&dev->q_ready);
+	notify = dev->provider_registered;
+	spin_unlock_irqrestore(&dev->q_lock, flags);
+	mutex_unlock(&dev->vf_mutex);
+
+	ATRACE_COUNTER(dev->v4l2_dev.name, omx_level);
+	ATRACE_COUNTER(dev->v4l2_dev.name, ready_level);
+	if (notify) {
+		for (i = 0; i < batch; i++)
+			vf_notify_receiver(dev->vf_provider_name,
+					   VFRAME_EVENT_PROVIDER_VFRAME_READY, NULL);
+	}
+	mutex_unlock(&dev->lifecycle_mutex);
 	return 0;
+
+unlock:
+	spin_unlock_irqrestore(&dev->q_lock, flags);
+	mutex_unlock(&dev->vf_mutex);
+	mutex_unlock(&dev->lifecycle_mutex);
+	if (ret == -ENOSPC)
+		pr_warn_ratelimited("amlvideo: ready queue full for QBUF index %u\n",
+				    p->index);
+	return ret;
 }
 
 static int vidioc_dqbuf(struct file *file, void *priv, struct v4l2_buffer *p)
@@ -601,14 +702,19 @@ static int vidioc_dqbuf(struct file *file, void *priv, struct v4l2_buffer *p)
 	u64 pts_us64 = 0;
 	u64 pts_tmp;
 	struct vframe_s *next_vf;
-
-	if (vfq_level(&dev->q_omx) == AMLVIDEO_POOL_SIZE - 1 || vfq_level(&dev->q_ready) == AMLVIDEO_POOL_SIZE - 1)
-		return -EAGAIN;
-
-	if (!vf_peek(dev->vf_receiver_name))
-		return -EAGAIN;
+	unsigned long flags;
+	int __maybe_unused omx_level;
+	bool can_dequeue;
 
 	mutex_lock(&dev->vf_mutex);
+	spin_lock_irqsave(&dev->q_lock, flags);
+	can_dequeue = dev->state == AMLVIDEO_RUNNING && dev->provider_registered &&
+		vfq_level(&dev->q_omx) + vfq_level(&dev->q_ready) < AMLVIDEO_POOL_SIZE;
+	spin_unlock_irqrestore(&dev->q_lock, flags);
+	if (!can_dequeue || !vf_peek(dev->vf_receiver_name)) {
+		mutex_unlock(&dev->vf_mutex);
+		return -EAGAIN;
+	}
 
 	dev->vf = vf_get(dev->vf_receiver_name);
 	if (!dev->vf) {
@@ -673,18 +779,29 @@ static int vidioc_dqbuf(struct file *file, void *priv, struct v4l2_buffer *p)
 
 	p->timestamp.tv_sec = pts_us64 >> 32;
 	p->timestamp.tv_usec = pts_us64 & 0xFFFFFFFF;
-	dev->last_pts_us64 = pts_us64;
-	dev->vf->pts_us64 = omx_freerun_index;
-	vfq_push(&dev->q_omx, dev->vf);
-	ATRACE_COUNTER(dev->v4l2_dev.name, vfq_level(&dev->q_omx));
-
-	if ((dev->vf->type & VIDTYPE_COMPRESS) != 0) {
+	if (dev->vf->type & VIDTYPE_COMPRESS) {
 		p->timecode.type = dev->vf->compWidth;
 		p->timecode.flags = dev->vf->compHeight;
 	} else {
 		p->timecode.type = dev->vf->width;
 		p->timecode.flags = dev->vf->height;
 	}
+
+	spin_lock_irqsave(&dev->q_lock, flags);
+	if (dev->state != AMLVIDEO_RUNNING ||
+	    vfq_level(&dev->q_omx) >= AMLVIDEO_POOL_SIZE) {
+		spin_unlock_irqrestore(&dev->q_lock, flags);
+		amlvideo_vf_put(dev->vf, dev);
+		dev->vf = NULL;
+		mutex_unlock(&dev->vf_mutex);
+		return -EAGAIN;
+	}
+	dev->vf->pts_us64 = omx_freerun_index;
+	vfq_push(&dev->q_omx, dev->vf);
+	omx_level = vfq_level(&dev->q_omx);
+	spin_unlock_irqrestore(&dev->q_lock, flags);
+	ATRACE_COUNTER(dev->v4l2_dev.name, omx_level);
+	dev->last_pts_us64 = pts_us64;
 dqbuf_done:
 	p->index = omx_freerun_index++;
 	p->sequence = dev->frame_num++;
@@ -972,7 +1089,10 @@ static int __init amlvideo_create_instance(int inst)
 	/* initialize locks */
 	spin_lock_init(&dev->slock);
 	mutex_init(&dev->mutex);
+	mutex_init(&dev->lifecycle_mutex);
 	mutex_init(&dev->vf_mutex);
+	spin_lock_init(&dev->q_lock);
+	amlvideo_init_queues(dev);
 
 	ret = -ENOMEM;
 	vfd = video_device_alloc();

@@ -62,6 +62,12 @@ static LIST_HEAD(vivi_devlist);
 
 #define AMLVIDEO_VF_NAME_SIZE 32
 
+enum amlvideo_state {
+	AMLVIDEO_STOPPED,
+	AMLVIDEO_RUNNING,
+	AMLVIDEO_RESETTING,
+};
+
 struct vivi_dev {
 	struct list_head vivi_devlist;
 	struct v4l2_device v4l2_dev;
@@ -84,7 +90,12 @@ struct vivi_dev {
 	struct vframe_s *amlvideo_pool_ready[AMLVIDEO_POOL_SIZE + 1];
 	struct vframe_s *amlvideo_pool_omx[AMLVIDEO_POOL_SIZE + 1];
 	int index;
+	/* Lock order: lifecycle_mutex -> vf_mutex -> q_lock. */
+	struct mutex lifecycle_mutex;
 	struct mutex vf_mutex;
+	spinlock_t q_lock;
+	enum amlvideo_state state;
+	bool provider_registered;
 	int amlvideo_v4l_num;
 	char vf_receiver_name[AMLVIDEO_VF_NAME_SIZE];
 	char vf_provider_name[AMLVIDEO_VF_NAME_SIZE];
